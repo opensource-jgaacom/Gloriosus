@@ -10,6 +10,8 @@
 #include <QTimer>
 #include <QVariantList>
 
+class QSettings;
+
 namespace gloriosus {
 
 /** The selected transcript is a projection of backend state. Drafts are local UI state. */
@@ -29,7 +31,8 @@ class ChatModel final : public QAbstractListModel {
     Q_PROPERTY(QString error READ error NOTIFY errorChanged FINAL)
 
 public:
-    ChatModel(IConversationService &conversations, IModelService &models, IEventSource &events, IPromptService *prompts = nullptr);
+    ChatModel(IConversationService &conversations, IModelService &models, IEventSource &events,
+              IPromptService *prompts = nullptr, QSettings *profile = nullptr);
     QCoro::Task<void> shutdown();
 
     QVariantList chats() const { return chats_; }
@@ -82,6 +85,7 @@ private:
         QString answer;
         QString reasoning;
         QString status;
+        bool restricted = false;
         bool operator==(const Row &) const = default;
     };
 
@@ -104,13 +108,20 @@ private:
     IConversationService &conversations_;
     IModelService &model_service_;
     IPromptService *prompts_;
+    QSettings *profile_;
+    QString last_used_model_;
     QVariantList chats_;
     QVariantList models_;
     QHash<QString, ModelId> model_ids_;
     QHash<QUuid, QString> model_choices_;
     QHash<QUuid, QString> drafts_;
     ConversationId selected_;
-    std::optional<ConversationExecution> execution_;
+    struct ExecutionState {
+        ExecutionId id;
+        std::optional<Outcome> outcome;
+        bool cancellation_requested;
+    };
+    std::optional<ExecutionState> execution_;
     std::vector<Row> rows_;
     QString model_availability_;
     QString error_;

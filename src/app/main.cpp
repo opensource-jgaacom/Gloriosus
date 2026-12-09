@@ -1,4 +1,6 @@
 #include "proxymodel.h"
+#include "searchmodel.h"
+#include "tools/search_sources.h"
 #include "approvalmodel.h"
 #include "chatmodel.h"
 #include "conversation/conversation_service.h"
@@ -256,7 +258,8 @@ int main(int argc, char **argv)
         if (path.trimmed().isEmpty())
             path = "run.log";
         const QString destination = QDir(logs).absoluteFilePath(path);
-        output.open(QFile::encodeName(destination).constData(), std::ios::app);
+        const bool truncate = settings.value("logging/truncateFile", true).toBool();
+        output.open(QFile::encodeName(destination).constData(), truncate ? std::ios::trunc : std::ios::app);
         if (!output)
             return fail("Cannot open log file " + destination);
         const auto threshold = level_override.value_or(
@@ -288,14 +291,23 @@ int main(int argc, char **argv)
         .file_handler = file_handler,
         .private_file = [&settings] { return settings.value("inference/logPrivateDataToFile", false).toBool(); }
     };
-    gloriosus::tools::Approvals approvals{events, database_path};
+    gloriosus::tools::Approvals approvals{events, database_path, [&settings] {
+        using gloriosus::tools::Approvals;
+        bool valid = false;
+        const auto seconds = settings.value("notifications/toolApprovalTimeoutSeconds",
+            qlonglong(Approvals::default_timeout.count())).toLongLong(&valid);
+        return valid ? std::chrono::seconds{seconds} : Approvals::default_timeout;
+    }};
     const auto web_enabled = [&settings] { return settings.value("tools/webEnabled", false).toBool(); };
     gloriosus::tools::ProxySettings proxy_settings{QDir(config).filePath("network-proxy.ini")};
     gloriosus::ProxyModel proxy_model{proxy_settings};
+    gloriosus::tools::SearchSources search_sources{QDir(config).filePath("web-search.ini"),
+        QDir(config).filePath("web-search-credentials.ini")};
+    gloriosus::SearchModel search_model{search_sources, proxy_settings};
     gloriosus::tools::Gateway tools{executions, approvals, session_log};
     tools.addProvider(QStringLiteral("native.math"), gloriosus::tools::calculator());
     tools.addProvider(QStringLiteral("native.time"), gloriosus::tools::timeTools(executions));
-    tools.addProvider(QStringLiteral("native.web"), gloriosus::tools::controlledWeb({}, web_enabled, &proxy_settings));
+    tools.addProvider(QStringLiteral("native.web"), gloriosus::tools::searchWeb(search_sources, proxy_settings, approvals, executions, web_enabled, database_path));
 #ifdef Q_OS_LINUX
     const auto worker_path = QDir(QCoreApplication::applicationDirPath()).filePath("gloriosus-luau-worker");
     const auto luau_available = QCoro::waitFor(gloriosus::tools::verifyLuauWorker(worker_path));
@@ -345,7 +357,7 @@ int main(int argc, char **argv)
         LFLOG_ERROR << "Cannot restore conversation history: " << exception.what();
         return fail("Cannot restore conversation history. See the log for details.");
     }
-    gloriosus::ChatModel chat_model{*conversations, *model_service, events, conversations.get()};
+    gloriosus::ChatModel chat_model{*conversations, *model_service, events, conversations.get(), &settings};
     gloriosus::ApprovalModel approval_model{approvals, events};
     gloriosus::McpModel mcp_model{*mcp, events};
     gloriosus::ModelCatalog model_catalog{*model_service, events};
@@ -359,6 +371,7 @@ int main(int argc, char **argv)
         {"modelCatalog", QVariant::fromValue(&model_catalog)},
         {"mcpModel", QVariant::fromValue(&mcp_model)},
         {"proxyModel", QVariant::fromValue(&proxy_model)},
+        {"searchModel", QVariant::fromValue(&search_model)},
         {"chatModel", QVariant::fromValue(&chat_model)},
         {"approvalModel", QVariant::fromValue(&approval_model)},
         {"builtInToolsMarkdown", builtInToolsMarkdown(tools)},
@@ -371,6 +384,7 @@ int main(int argc, char **argv)
     if (loaded)
         LFLOG_DEBUG << "Application window loaded";
     const auto exit_code = loaded ? app.exec() : fail("Cannot load the application window.");
+    QCoro::waitFor(search_model.shutdown());
     QCoro::waitFor(proxy_model.shutdown());
     QCoro::waitFor(mcp_model.shutdown());
     QCoro::waitFor(approval_model.shutdown());

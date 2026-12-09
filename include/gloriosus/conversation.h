@@ -37,6 +37,14 @@ struct ConversationSummary {
     qint64 updated_at = 0; ///< UTC Unix milliseconds.
 };
 
+/** Application metadata only. Never encoded as model context. */
+struct RetentionMarker {
+    QStringList providers;
+    ToolResult::Status status;
+    ContentRetention retention;
+    bool derived_answer = false;
+};
+
 struct ConversationExecution {
     ExecutionId id;
     MessageId reply;
@@ -44,6 +52,8 @@ struct ConversationExecution {
     bool cancellation_requested = false;
     QString detail; ///< Safe status or diagnostic for the transcript.
     std::vector<ToolRound> tool_rounds;
+    ContentPolicy reply_policy;
+    std::vector<RetentionMarker> retention_markers;
 };
 
 struct Conversation {

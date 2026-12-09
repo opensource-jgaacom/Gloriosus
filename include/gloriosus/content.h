@@ -85,10 +85,20 @@ struct ToolCallContent {
 using ToolResultPart = std::variant<TextContent, ImageContent, AudioContent,
     VideoContent, DocumentContent, TranscriptContent, VectorContent, StructuredContent>;
 
+/** Bounded, approved external data and metadata that travel together. */
+struct DocumentResult {
+    struct Reference { DocumentId id; QJsonObject metadata; };
+    std::variant<std::vector<ToolResultPart>, Reference> content;
+    ContentPolicy policy;
+    ExecutionId execution;
+    StoragePolicy storage = StoragePolicy::MemoryOnly;
+};
+
 struct ToolResultContent {
     QString callId;
     std::vector<ToolResultPart> content;
     bool error = false;
+    ContentPolicy policy; ///< Retained with copies of the tool result and excluded from wire encoding.
 };
 
 /** @brief Ordered, native multimodal content, independent of wire protocols. */

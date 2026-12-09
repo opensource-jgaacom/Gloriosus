@@ -17,6 +17,7 @@ struct ExecutionContext {
     ExecutionId id;
     std::stop_token cancellation;
     std::optional<std::chrono::steady_clock::time_point> deadline;
+    ContentPolicy input_policy; ///< Additional source restrictions inherited by this operation.
 };
 
 } // namespace gloriosus

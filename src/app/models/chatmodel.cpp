@@ -4,6 +4,7 @@
 
 #include <QClipboard>
 #include <QGuiApplication>
+#include <QSettings>
 
 #include <algorithm>
 #include <chrono>
@@ -13,7 +14,8 @@
 namespace gloriosus {
 namespace {
 
-enum Role { User = Qt::UserRole + 1, Answer, Reasoning, Status };
+enum Role { User = Qt::UserRole + 1, Answer, Reasoning, Status, Restricted };
+constexpr auto last_model_setting = "chat/lastUsedModel";
 
 template<class Tag>
 QString key(Id<Tag> id)
@@ -100,8 +102,10 @@ bool is_reasoning(const InferenceEvent &event)
 
 } // namespace
 
-ChatModel::ChatModel(IConversationService &conversations, IModelService &models, IEventSource &events, IPromptService *prompts)
-    : conversations_{conversations}, model_service_{models}, prompts_{prompts}
+ChatModel::ChatModel(IConversationService &conversations, IModelService &models, IEventSource &events,
+                     IPromptService *prompts, QSettings *profile)
+    : conversations_{conversations}, model_service_{models}, prompts_{prompts}, profile_{profile},
+      last_used_model_{profile ? profile->value(last_model_setting).toString() : QString{}}
 {
     using namespace std::chrono_literals;
     update_.setSingleShot(true);
@@ -195,13 +199,15 @@ QVariant ChatModel::data(const QModelIndex &index, int role) const
         case Answer: return row.answer;
         case Reasoning: return row.reasoning;
         case Status: return row.status;
+        case Restricted: return row.restricted;
         default: return {};
     }
 }
 
 QHash<int, QByteArray> ChatModel::roleNames() const
 {
-    return {{User, "userMessage"}, {Answer, "answer"}, {Reasoning, "reasoning"}, {Status, "statusText"}};
+    return {{User, "userMessage"}, {Answer, "answer"}, {Reasoning, "reasoning"}, {Status, "statusText"},
+        {Restricted, "restrictedContent"}};
 }
 
 void ChatModel::newChat(bool privateChat)
@@ -298,7 +304,25 @@ QCoro::Task<void> ChatModel::create(StoragePolicy storage)
 {
     ConversationOptions options;
     options.storage = storage;
-    setChat(co_await conversations_.create(std::move(options)));
+    if (!last_used_model_.isEmpty() && (loading_models_ || models_dirty_))
+        co_await loadModels();
+    if (const auto model = model_ids_.constFind(last_used_model_); model != model_ids_.cend())
+        options.model = *model;
+    const auto selected_model = options.model;
+    const auto id = co_await conversations_.create(std::move(options));
+    if (selected_model)
+        model_choices_.insert(id.value, key(*selected_model));
+    setChat(id);
+}
+
+static QString retentionNotice(const ConversationExecution &execution)
+{
+    const bool answer = std::ranges::any_of(execution.retention_markers, &RetentionMarker::derived_answer);
+    if (answer)
+        return QObject::tr("Search results and the derived answer were not retained because of the provider’s retention policy.");
+    if (!execution.retention_markers.empty())
+        return QObject::tr("Search results were not retained because of the provider’s retention policy.");
+    return {};
 }
 
 QCoro::Task<void> ChatModel::copy(ConversationId id)
@@ -310,6 +334,13 @@ QCoro::Task<void> ChatModel::copy(ConversationId id)
     for (const auto &message : conversation.messages) {
         markdown += (message.role == Message::Role::User ? tr("## You") : tr("## Assistant"))
             + QStringLiteral("\n\n");
+        const auto execution = std::ranges::find(conversation.executions, message.id, &ConversationExecution::reply);
+        if (execution != conversation.executions.end() &&
+            !contentMayPersist(execution->reply_policy.retention, StoragePolicy::Persistent)) {
+            markdown += QStringLiteral("> ") + tr("This answer is excluded by the search provider’s retention policy.")
+                + QStringLiteral("\n\n");
+            continue;
+        }
         QString answer;
         QString reasoning;
         for (const auto &part : message.content) {
@@ -325,9 +356,12 @@ QCoro::Task<void> ChatModel::copy(ConversationId id)
         }
         if (!answer.isEmpty())
             markdown += answer + QStringLiteral("\n\n");
-        const auto execution = std::ranges::find(conversation.executions, message.id, &ConversationExecution::reply);
-        if (execution != conversation.executions.end() && !execution->detail.isEmpty())
-            markdown += QStringLiteral("> ") + execution->detail.simplified() + QStringLiteral("\n\n");
+        if (execution != conversation.executions.end()) {
+            if (!execution->detail.isEmpty())
+                markdown += QStringLiteral("> ") + execution->detail.simplified() + QStringLiteral("\n\n");
+            if (const auto notice = retentionNotice(*execution); !notice.isEmpty())
+                markdown += QStringLiteral("> ") + notice + QStringLiteral("\n\n");
+        }
     }
     QGuiApplication::clipboard()->setText(markdown);
 }
@@ -391,9 +425,14 @@ QCoro::Task<void> ChatModel::submit(ConversationId id, ModelId model, QString te
 {
     SubmitMessage message{{TextContent{text}}, model, {}};
     co_await conversations_.submit(id, std::move(message));
+    last_used_model_ = key(model);
+    model_choices_.insert(id.value, last_used_model_);
+    auto snapshot = co_await conversations_.get(id);
+    // Private and temporary model use can seed new chats in this session only.
+    if (profile_ && snapshot.summary.options.storage == StoragePolicy::Persistent)
+        profile_->setValue(last_model_setting, last_used_model_);
     if (id == selected_)
-        show(co_await conversations_.get(id));
-    model_choices_.insert(id.value, key(model));
+        show(std::move(snapshot));
     if (drafts_.value(id.value) == text) {
         drafts_.remove(id.value);
         if (id == selected_)
@@ -565,10 +604,17 @@ void ChatModel::show(Conversation snapshot)
         if (!row.user) {
             const auto execution = std::ranges::find(snapshot.executions, message.id, &ConversationExecution::reply);
             if (execution != snapshot.executions.end()) {
-                if (execution->outcome)
-                    row.status = execution->detail.isEmpty() && row.answer.isEmpty() ? tr("No answer text.") : execution->detail;
-                else
+                row.restricted = !contentMayPersist(execution->reply_policy.retention, StoragePolicy::Persistent);
+                if (execution->outcome) {
+                    const auto notice = retentionNotice(*execution);
+                    row.status = execution->detail;
+                    if (!notice.isEmpty())
+                        row.status += (row.status.isEmpty() ? QString{} : QStringLiteral(" ")) + notice;
+                    if (row.status.isEmpty() && row.answer.isEmpty())
+                        row.status = tr("No answer text.");
+                } else {
                     row.status = execution->cancellation_requested ? tr("Stopping…") : tr("Generating…");
+                }
 
                 if (!execution->outcome && !row.reasoning.isEmpty()) {
                     if (row_index >= rowCount() || rows_[row_index].reasoning.isEmpty()) {
@@ -598,8 +644,12 @@ void ChatModel::show(Conversation snapshot)
     }
     const auto was_generating = generating();
     const auto was_stopping = stopping();
-    execution_ = snapshot.executions.empty() ? std::nullopt
-        : std::optional{std::move(snapshot.executions.back())};
+    if (snapshot.executions.empty())
+        execution_.reset();
+    else {
+        const auto &last = snapshot.executions.back();
+        execution_ = ExecutionState{last.id, last.outcome, last.cancellation_requested};
+    }
     if (!generating())
         reasoning_period_.stop();
     if (was_generating != generating() || was_stopping != stopping())

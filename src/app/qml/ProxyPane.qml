@@ -9,6 +9,7 @@ ColumnLayout {
     required property real uiScale
     required property ProxyModel proxyModel
 
+    property string initialInstance: ""
     spacing: 8 * uiScale
 
     readonly property int scopeIndex: scope.currentIndex
@@ -38,7 +39,13 @@ ColumnLayout {
         saveStatus = form.error ?? ""
     }
 
-    Component.onCompleted: reload()
+    Component.onCompleted: {
+        if (initialInstance) {
+            scope.currentIndex = 3
+            instance.text = initialInstance
+        }
+        reload()
+    }
 
     Label {
         Layout.fillWidth: true

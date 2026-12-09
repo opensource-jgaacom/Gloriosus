@@ -19,12 +19,21 @@ Pane {
     property bool enterToSend: true
     property ApprovalModel approvals
     property ProxyModel proxyModel
+    property SearchModel searchModel
+    property string proxySearchInstance: ""
     property bool permissionsReset: false
     property string builtInToolsMarkdown
     property bool luauAvailable: false
     property Component mcpPage
     property Component modelsPage
     property Component logViewerPage
+
+    Settings {
+        id: searchLayout
+        location: pane.preferencesUrl
+        category: "webSearch"
+        property real sidebarWidth: 250
+    }
 
     readonly property bool compactNavigation: width < 460 * uiScale
     readonly property var themes: Themes.entries
@@ -54,6 +63,7 @@ Pane {
         ] },
         { heading: qsTr("Tools"), pages: [
             { id: "mcp", icon: "mcp", name: qsTr("MCP") },
+            { id: "search", icon: "network", name: qsTr("Web search") },
             { id: "skills", icon: "skills", name: qsTr("Skills") },
             { id: "built-in", icon: "tools", name: qsTr("Built-in") }
         ] }
@@ -153,6 +163,7 @@ Pane {
         property string consoleLevel: "info"
         property string fileLevel: "off"
         property string filePath: "run.log"
+        property bool truncateFile: true
         property string internalLevel: pane.defaultInternalLevel
     }
 
@@ -164,6 +175,13 @@ Pane {
         property int answerTimeoutSeconds: 0
         property bool logPrivateData: false
         property bool logPrivateDataToFile: false
+    }
+
+    Settings {
+        id: notifications
+        location: pane.preferencesUrl
+        category: "notifications"
+        property int toolApprovalTimeoutSeconds: 300
     }
 
     component LogLevelBox: ComboBox {
@@ -290,6 +308,12 @@ Pane {
 
                 Loader {
                     anchors.fill: parent
+                    visible: pane.section === "search"
+                    sourceComponent: pane.searchModel ? searchPage : undefined
+                }
+
+                Loader {
+                    anchors.fill: parent
                     visible: pane.section === "log-viewer"
                     sourceComponent: pane.logViewerPage
                 }
@@ -307,7 +331,7 @@ Pane {
                     id: content
                     anchors.fill: parent
                     visible: pane.section !== "mcp" && pane.section !== "models"
-                        && pane.section !== "log-viewer" && pane.section !== "hub"
+                        && pane.section !== "log-viewer" && pane.section !== "hub" && pane.section !== "search"
                     contentWidth: availableWidth
                     ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
                     clip: true
@@ -347,6 +371,7 @@ Pane {
                                     : pane.section === "network-proxy" ? proxyPage
                                     : pane.section === "logging" ? loggingPage
                                     : pane.section === "inference" ? inferencePage
+                                    : pane.section === "notifications" ? notificationsPage
                                     : pane.section === "appearance" ? appearancePage
                                     : pane.section === "general" ? generalPage : emptyPage
                             }
@@ -382,6 +407,22 @@ Pane {
         ProxyPane {
             uiScale: pane.uiScale
             proxyModel: pane.proxyModel
+            initialInstance: pane.proxySearchInstance
+        }
+    }
+
+    Component {
+        id: searchPage
+
+        SearchPane {
+            uiScale: pane.uiScale
+            searchModel: pane.searchModel
+            sidebarWidth: searchLayout.sidebarWidth
+            onSidebarWidthAdjusted: width => searchLayout.sidebarWidth = width
+            onProxyRequested: id => {
+                pane.proxySearchInstance = id
+                pane.section = "network-proxy"
+            }
         }
     }
 
@@ -420,7 +461,7 @@ Pane {
             Label {
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
-                text: qsTr("Tool-capable chats can request public HTTPS pages that serve plain text or JSON. Requests require your approval or a matching remembered grant.")
+                text: qsTr("Tool-capable chats can request text and data from public HTTPS pages. Requests require your approval or a matching remembered grant.")
             }
             Button {
                 objectName: "viewAllTools"
@@ -494,6 +535,41 @@ Pane {
                     promptSettings.rootTemplate = profilePrompt.text
                     promptSettings.sync()
                 }
+            }
+        }
+    }
+
+    Component {
+        id: notificationsPage
+
+        ColumnLayout {
+            spacing: 8 * pane.uiScale
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Tool approval timeout (seconds)")
+                wrapMode: Text.Wrap
+            }
+
+            SpinBox {
+                objectName: "toolApprovalTimeoutSeconds"
+                Layout.fillWidth: true
+                Accessible.name: qsTr("Tool approval timeout in seconds")
+                editable: true
+                from: 1
+                to: 3600
+                value: notifications.toolApprovalTimeoutSeconds
+                onValueModified: {
+                    notifications.toolApprovalTimeoutSeconds = value
+                    notifications.setValue("toolApprovalTimeoutSeconds", value)
+                    notifications.sync()
+                }
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Applies to new tool approvals and web content reviews. A shorter chat answer deadline can end the wait sooner.")
+                wrapMode: Text.Wrap
             }
         }
     }
@@ -636,6 +712,18 @@ Pane {
                 Layout.fillWidth: true
                 text: qsTr("Relative paths resolve under the profile’s log directory.")
                 wrapMode: Text.Wrap
+            }
+
+            CheckBox {
+                objectName: "truncateLogFile"
+                Layout.columnSpan: loggingGrid.columns
+                text: qsTr("Truncate existing log file at startup")
+                checked: logging.truncateFile
+                onToggled: {
+                    logging.truncateFile = checked
+                    logging.setValue("truncateFile", checked)
+                    logging.sync()
+                }
             }
 
             Label { text: qsTr("In-app level") }

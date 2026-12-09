@@ -1,4 +1,6 @@
 #include "conversation/conversation_service.h"
+#include "conversation/history.h"
+#include "storage/database_task.h"
 #include "execution/execution_registry.h"
 #include "tools/gateway.h"
 #include "tools/native.h"
@@ -20,6 +22,7 @@
 #include <algorithm>
 #include <fstream>
 #include <functional>
+#include <gloriosus/itoolprovider.h>
 #include <iostream>
 #include <stdexcept>
 #include <sstream>
@@ -423,7 +426,80 @@ QCoro::Task<void> check_inference(QString path)
     registry.retire(execution);
 }
 
-QCoro::Task<void> check_agent_chat(QString path)
+// A deterministic Brave stand-in for the normal native search entry point.
+class RestrictedSearchFixture final : public IToolProvider {
+public:
+    QCoro::Task<std::vector<ToolDescriptor>> discover(ExecutionContext) override
+    {
+        co_return std::vector<ToolDescriptor>{{{"native.web", "search"}, "Fake Brave search",
+            {{"type", "object"}, {"additionalProperties", false}, {"required", QJsonArray{"query"}},
+             {"properties", QJsonObject{{"query", QJsonObject{{"type", "string"}, {"maxLength", 512}}}}}}, "fixture",
+             quint32(ToolEffect::NetworkAccess)}};
+    }
+
+    QCoro::Task<ToolTarget> prepareTarget(const ToolId &, const QJsonObject &args, ExecutionContext) const override
+    {
+        co_return ToolTarget{"https://example.test", args.value("query").toString()};
+    }
+
+    QCoro::Task<ToolResult> invoke(ToolId, QString, ToolTarget, ToolInvocation invocation, ExecutionContext) override
+    {
+        ++calls;
+        co_return ToolResult{{invocation.call.callId, {StructuredContent{QJsonObject{
+            {"title", "RESTRICTED_SEARCH_SNIPPET"}, {"url", "https://example.test/restricted"}}}}, false,
+            {ContentRetention::ExecutionOnly, {"brave"}}}, ToolResult::Status::Completed};
+    }
+
+    int calls = 0;
+};
+
+QCoro::Task<void> check_restricted_checkpoint(const QString &path)
+{
+    expect(co_await storage::initialize_database(path), "Cannot initialize restricted checkpoint fixture.");
+    chat::History history{path};
+    const ConversationId id{QUuid::createUuid()};
+    const MessageId reply_id{QUuid::createUuid()};
+    const ConversationSummary summary{id, {.title = "Checkpoint fixture"}};
+    ConversationExecution state{.id = {QUuid::createUuid()}, .reply = reply_id};
+    const Message message{{QUuid::createUuid()}, Message::Role::User, {TextContent{"Visible prompt"}}};
+    co_await history.create(summary);
+    co_await history.begin(summary, 0, message, state);
+    ToolExchange exchange{{"kept-correlation-only-in-memory", "native_web__search", {{"query", "RESTRICTED_QUERY"}}},
+        {{QStringLiteral("kept-correlation-only-in-memory"), {TextContent{"RESTRICTED_SNIPPET"}}, false,
+            {ContentRetention::ExecutionOnly, {"brave"}}}, ToolResult::Status::Completed, {}, ToolId{"native.web", "search"}}};
+    state.tool_rounds.push_back({{ReasoningContent{"RESTRICTED_REASON"}, TextContent{"RESTRICTED_ASSISTANT"}}, {exchange}});
+    co_await history.checkpointRounds(id, 0, state);
+    const auto row = co_await storage::database_task(path, "inspect test checkpoint", storage::Access::Read,
+        [](storage::Database &db) {
+            auto row = db.prepare("SELECT tool_rounds FROM conversation_turns");
+            return row.next() ? row.text(0) : QString{};
+        });
+    const auto recovered = co_await history.load(id);
+    expect(row.contains("brave") && !row.contains("RESTRICTED_") && !row.contains("kept-correlation") &&
+        recovered.executions.front().tool_rounds.empty() && recovered.executions.front().retention_markers.size() == 1 &&
+        recovered.executions.front().outcome == Outcome::Failed,
+        "An interrupted checkpoint retained restricted content or restored an incomplete exchange.");
+}
+
+void check_retention_matrix()
+{
+    for (const auto storage : {StoragePolicy::Persistent, StoragePolicy::Temporary, StoragePolicy::MemoryOnly}) {
+        using Retention = ContentRetention;
+        expect(effectiveRetention(Retention::PersistentAllowed, storage) ==
+            (storage == StoragePolicy::Persistent ? Retention::PersistentAllowed : Retention::SessionOnly) &&
+            effectiveRetention(Retention::SessionOnly, storage) == Retention::SessionOnly &&
+            effectiveRetention(Retention::ExecutionOnly, storage) == Retention::ExecutionOnly,
+            "The content retention and storage policy intersection was incorrect.");
+    }
+    ContentPolicy joined{ContentRetention::SessionOnly, {"one"}};
+    joined.restrictWith({ContentRetention::ExecutionOnly, {"two"}});
+    joined.restrictWith({ContentRetention::PersistentAllowed, {"one"}});
+    expect(joined.retention == ContentRetention::ExecutionOnly && joined.providers == QStringList{"one", "two"},
+        "Combining provenance weakened content retention.");
+}
+
+QCoro::Task<void> check_agent_chat(QString path, bool restricted = false,
+                                   StoragePolicy chat_storage = StoragePolicy::Persistent, Outcome terminal = Outcome::Completed)
 {
     expect(co_await storage::initialize_database(path), "Cannot initialize the agent fixture database.");
     Fixture server;
@@ -445,8 +521,15 @@ QCoro::Task<void> check_agent_chat(QString path)
     inference::Accounting accounting(path);
     tools::Approvals approvals{source};
     tools::Gateway gateway{registry, approvals};
-    gateway.addProvider("native.math", tools::calculator());
-    const auto inference = inference::make_service(path, registry, accounting, {},
+    const auto fixture = std::make_shared<RestrictedSearchFixture>();
+    if (restricted)
+        gateway.addProvider("native.web", fixture);
+    else
+        gateway.addProvider("native.math", tools::calculator());
+    std::ostringstream private_logs;
+    logfault::StreamHandler handler{private_logs, logfault::LogLevel::TRACE};
+    const inference::SessionLog log{&handler, [] { return true; }, &handler, [] { return true; }};
+    const auto inference = inference::make_service(path, registry, accounting, log,
         [&gateway](auto execution, auto invocation, const auto &definitions) {
             return gateway.matches(execution, invocation, definitions);
         });
@@ -457,12 +540,13 @@ QCoro::Task<void> check_agent_chat(QString path)
     co_await chat->restore();
     ConversationOptions options;
     options.model = config.id;
+    options.storage = chat_storage;
     options.context_tokens = 4096;
     const auto id = co_await chat->create(options);
     options.prompt_mode = PromptMode::Extend;
     options.root_prompt = QStringLiteral("Use the configured calculation tool.");
     const auto preview = co_await chat->preview(id, options);
-    expect(preview.text.contains("native_math__calculate") &&
+    expect(preview.text.contains(restricted ? "native_web__search" : "native_math__calculate") &&
            preview.text.endsWith(options.root_prompt) && server.requests == 0,
            "Prompt preview omitted the authorized catalog or performed inference.");
     co_await chat->update(id, options);
@@ -475,27 +559,61 @@ QCoro::Task<void> check_agent_chat(QString path)
         const auto system = messages.first().toObject().value("content").toString();
         if (server.requests == 1) {
             root = system;
-            send(socket, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"calc\","
-                         "\"function\":{\"name\":\"native_math__calculate\",\"arguments\":\"{\\\"expression\\\":\\\"2+3\\\"}\"}}]},"
-                         "\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n", true);
+            const QJsonObject function{{"name", restricted ? "native_web__search" : "native_math__calculate"},
+                {"arguments", restricted ? R"({"query":"fixture"})" : R"({"expression":"2+3"})"}};
+            const QJsonArray calls{QJsonObject{{"index", 0}, {"id", "calc"}, {"function", function}}};
+            const QJsonArray choices{QJsonObject{{"delta", QJsonObject{{"tool_calls", calls}}}, {"finish_reason", "tool_calls"}}};
+            send(socket, QByteArray("data: ") + QJsonDocument(QJsonObject{{"choices", choices}}).toJson(QJsonDocument::Compact) +
+                "\n\ndata: [DONE]\n\n", true);
             return;
         }
-        const auto tool = messages.at(3).toObject();
+        const auto tool = messages.size() > 3 ? messages.at(3).toObject() : QJsonObject{};
         const bool content = tool.value("role") == QStringLiteral("tool") &&
             tool.value("tool_call_id") == QStringLiteral("calc") &&
-            QJsonDocument::fromJson(tool.value("content").toString().toUtf8()).object().value("value").toInt() == 5;
+            (restricted ? tool.value("content").toString().contains("RESTRICTED_SEARCH_SNIPPET")
+                        : QJsonDocument::fromJson(tool.value("content").toString().toUtf8()).object().value("value").toInt() == 5);
         if (server.requests == 2)
             correct_followup = root == system && messages.size() == 4 && content;
-        if (server.requests == 3)
-            surviving_history = messages.size() == 6 && content;
+        if (server.requests == 3) {
+            if (restricted) {
+                const auto reply = messages.size() == 4 ? messages.at(2).toObject() : QJsonObject{};
+                surviving_history = messages.size() == 4 && messages.at(1).toObject().value("role") == "user" &&
+                    reply.value("role") == "assistant" && reply.value("content") == "RETAINED_FINAL_ANSWER" &&
+                    !reply.contains("tool_calls") && messages.at(3).toObject().value("role") == "user" &&
+                    !QJsonDocument(messages).toJson(QJsonDocument::Compact).contains("RESTRICTED_");
+            } else {
+                surviving_history = messages.size() == 6 && content;
+            }
+        }
+        if (restricted && server.requests == 2 && terminal != Outcome::Completed) {
+            if (terminal == Outcome::Failed)
+                socket.disconnectFromHost();
+            return;
+        }
+        if (restricted && server.requests == 2) {
+            send(socket, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"RESTRICTED_REASONING\"}}]}\n\n"
+                "data: {\"choices\":[{\"delta\":{\"content\":\"RETAINED_FINAL_ANSWER\"},\"finish_reason\":\"stop\"}]}\n\n"
+                "data: [DONE]\n\n", true);
+            return;
+        }
         send(socket, "data: {\"choices\":[{\"delta\":{\"content\":\"Five.\"},\"finish_reason\":\"stop\"}]}\n\n"
                      "data: [DONE]\n\n", true);
     };
     const auto run_turn = [&](QString prompt) -> QCoro::Task<void> {
-        co_await chat->submit(id, {{TextContent{std::move(prompt)}}, {}, {}});
+        const auto execution = co_await chat->submit(id, {{TextContent{std::move(prompt)}}, {}, {}});
+        bool cancelled = false;
         QTimer poll;
         poll.setSingleShot(true);
         for (int attempt = 0; attempt < 100; ++attempt) {
+            if (restricted && server.requests == 1) {
+                const auto pending = co_await approvals.pending(execution);
+                if (!pending.empty())
+                    co_await approvals.resolve(pending.front().id, ApprovalDecision::Once, ApprovalScope::Specific);
+            }
+            if (terminal == Outcome::Cancelled && server.requests == 2 && !cancelled) {
+                co_await chat->cancel(execution);
+                cancelled = true;
+            }
             const auto snapshot = co_await chat->get(id);
             if (!snapshot.executions.empty() && snapshot.executions.back().outcome)
                 co_return;
@@ -507,6 +625,39 @@ QCoro::Task<void> check_agent_chat(QString path)
     co_await run_turn(QStringLiteral("What is 2 + 3?"));
     co_await chat->shutdown();
     expect(correct_followup && server.requests == 2, "The agent did not complete the first tool round over Chat Completions.");
+    if (restricted) {
+        const auto check_result = [&] (const Conversation &snapshot) {
+            const auto &execution = snapshot.executions.front();
+            const auto &reply = snapshot.messages.at(1).content;
+            const bool completed = terminal == Outcome::Completed;
+            expect(execution.outcome == terminal && execution.tool_rounds.empty() &&
+                execution.retention_markers.size() == (completed ? 1 : 2) &&
+                execution.retention_markers.front().providers == QStringList{"brave"},
+                "Restricted search rounds survived execution or their markers were missing.");
+            if (completed) {
+                const auto *answer = reply.size() == 1 ? std::get_if<TextContent>(&reply.front()) : nullptr;
+                expect(answer && answer->text == "RETAINED_FINAL_ANSWER" && !execution.retention_markers.front().derived_answer,
+                    "The final answer was lost or restricted reasoning was retained.");
+            } else {
+                expect(reply.empty() && execution.retention_markers.back().derived_answer,
+                    "Restricted partial output survived a failed or cancelled execution.");
+            }
+        };
+        check_result(co_await chat->get(id));
+        if (chat_storage == StoragePolicy::Persistent) {
+            chat = make_chat();
+            co_await chat->restore();
+            check_result(co_await chat->get(id));
+            expect(server.requests == 2 && fixture->calls == 1, "Restoring the chat replayed the search.");
+            if (terminal == Outcome::Completed) {
+                co_await run_turn(QStringLiteral("Next turn."));
+                co_await chat->shutdown();
+                expect(surviving_history && fixture->calls == 1, "Restored context lost the answer or included a restricted exchange.");
+            }
+        }
+        expect(private_logs.str().find("RESTRICTED_") == std::string::npos, "Restricted content entered private diagnostics.");
+        co_return;
+    }
     chat = make_chat();
     co_await chat->restore();
     const auto stored = co_await chat->get(id);
@@ -528,6 +679,12 @@ int main(int argc, char **argv)
         expect(directory.isValid(), "Cannot create inference fixture directory.");
         QCoro::waitFor(check_inference(directory.filePath(QStringLiteral("test.sqlite3"))));
         QCoro::waitFor(check_agent_chat(directory.filePath(QStringLiteral("agent.sqlite3"))));
+        check_retention_matrix();
+        QCoro::waitFor(check_restricted_checkpoint(directory.filePath("checkpoint.sqlite3")));
+        for (const auto storage : {StoragePolicy::Persistent, StoragePolicy::Temporary, StoragePolicy::MemoryOnly})
+            QCoro::waitFor(check_agent_chat(directory.filePath(QStringLiteral("restricted-%1.sqlite3").arg(int(storage))), true, storage));
+        QCoro::waitFor(check_agent_chat(directory.filePath("failed.sqlite3"), true, StoragePolicy::Persistent, Outcome::Failed));
+        QCoro::waitFor(check_agent_chat(directory.filePath("cancelled.sqlite3"), true, StoragePolicy::Persistent, Outcome::Cancelled));
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

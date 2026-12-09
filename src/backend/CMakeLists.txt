@@ -27,8 +27,11 @@ add_library(gloriosus-backend STATIC
     tools/native.cpp
     tools/network_proxy.cpp
     tools/schema.cpp
+    tools/search_sources.cpp
     tools/web.cpp
+    tools/web_content.cpp
 )
+target_compile_definitions(gloriosus-backend PRIVATE GLORIOSUS_DEFAULT_SEARCH_PROVIDER="${GLORIOSUS_DEFAULT_SEARCH_PROVIDER}")
 target_include_directories(gloriosus-backend INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(gloriosus-backend
     PUBLIC gloriosus-api logfault::logfault

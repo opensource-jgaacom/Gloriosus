@@ -49,6 +49,10 @@ struct ToolTarget {
     QString route_description;
     QString route_binding;
     std::optional<NetworkRoute> route;
+    QString cost_notice; ///< Trusted provider disclosure. A metered call is always one-shot.
+    bool configured_local_service = false;
+    bool plain_http_fetch = false;
+    QString unavailable; ///< Fixed diagnostic from the trusted provider.
     bool operator==(const ToolTarget &) const = default;
 };
 
@@ -76,6 +80,15 @@ struct ToolExchange {
 struct ToolRound {
     std::vector<Content> assistant; ///< Readable context before calls. Opaque continuation is never stored here.
     std::vector<ToolExchange> exchanges;
+    ContentPolicy policy; ///< Strictest policy of the full correlated round.
 };
+
+inline ContentPolicy roundContentPolicy(const ToolRound &round)
+{
+    auto policy = round.policy;
+    for (const auto &exchange : round.exchanges)
+        policy.restrictWith(exchange.result.result.policy);
+    return policy;
+}
 
 } // namespace gloriosus

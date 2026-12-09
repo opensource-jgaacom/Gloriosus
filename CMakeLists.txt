@@ -1,6 +1,13 @@
 cmake_minimum_required(VERSION 3.24)
 project(Gloriosus VERSION 0.1.0 LANGUAGES CXX)
 
+set(GLORIOSUS_DEFAULT_SEARCH_PROVIDER "duckduckgo" CACHE STRING "Default web search provider for new profiles")
+set(gloriosus_search_providers duckduckgo searxng wikipedia brave cloudflare exa)
+set_property(CACHE GLORIOSUS_DEFAULT_SEARCH_PROVIDER PROPERTY STRINGS ${gloriosus_search_providers})
+if(NOT GLORIOSUS_DEFAULT_SEARCH_PROVIDER IN_LIST gloriosus_search_providers)
+    message(FATAL_ERROR "Unsupported GLORIOSUS_DEFAULT_SEARCH_PROVIDER: ${GLORIOSUS_DEFAULT_SEARCH_PROVIDER}")
+endif()
+
 find_package(Qt6 6.8 REQUIRED COMPONENTS Quick QuickControls2 Network)
 find_package(SQLite3 3.37 REQUIRED)
 qt_standard_project_setup(REQUIRES 6.8)

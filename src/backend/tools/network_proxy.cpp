@@ -96,10 +96,10 @@ QCoro::Task<QNetworkProxy> systemProxy(QUrl url, ProxySettings::SystemDiscovery 
 {
     requireActive(context);
     // Keep chat data and URL paths out of platform proxy discovery. Qt backends can
-    // use the HTTPS scheme and authority for bypass/PAC selection.
+    // use the scheme and authority for bypass/PAC selection.
     url.setPath(QString{});
     url.setQuery(QString{});
-    url.setPort(url.port(443));
+    url.setPort(url.port(url.scheme() == "http" ? 80 : 443));
     QPromise<QList<QNetworkProxy>> promise;
     const auto future = promise.future();
     promise.start();

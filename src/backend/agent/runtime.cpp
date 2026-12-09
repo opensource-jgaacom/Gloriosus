@@ -1,6 +1,8 @@
 #include "runtime.h"
 #include "../tools/call_log.h"
 
+#include <gloriosus/logging.h>
+
 #include <QRegularExpression>
 #include <QSet>
 
@@ -69,8 +71,11 @@ QCoro::Task<InferenceResult> run(IToolService &tools, ExecutionContext context, 
             throw std::runtime_error{"The tool catalog changed during this turn. Start a new turn to continue."};
         auto result = co_await infer(invocation, request);
         checkActive(context);
+        request.input_policy.restrictWith(result.output_policy);
+        result.output_policy.restrictWith(request.input_policy);
 
         ToolRound round;
+        round.policy = request.input_policy;
         std::vector<ToolCallContent> calls;
         bool invalid_calls = false;
         for (auto &part : result.content) {
@@ -85,10 +90,12 @@ QCoro::Task<InferenceResult> run(IToolService &tools, ExecutionContext context, 
             }
         }
         const auto reject = [&](ToolResult::Status status, const char *detail) {
-            for (const auto &call : calls)
-                gloriosus::tools::traceCall(log, context.id, invocation, call, status, QString::fromLatin1(detail));
+            if (request.input_policy.retention == ContentRetention::PersistentAllowed)
+                for (const auto &call : calls)
+                    gloriosus::tools::traceCall(log, context.id, invocation, call, status, QString::fromLatin1(detail));
             throw std::runtime_error{detail};
         };
+        LFLOG_TRACE << "Agent inference step " << (step + 1) << " returned " << calls.size() << " tool call(s)";
         if (invalid_calls)
             reject(ToolResult::Status::Denied, "The model returned an invalid or unadvertised tool call.");
         if (result.finish_reason != Reason::ToolCalls) {
@@ -99,18 +106,22 @@ QCoro::Task<InferenceResult> run(IToolService &tools, ExecutionContext context, 
         if (calls.empty() || call_ids.size() > max_tool_calls || step + 1 == inference_steps)
             reject(ToolResult::Status::LimitExceeded, "The agent reached its tool call or inference step limit.");
 
+        context.input_policy = request.input_policy;
         for (auto &call : calls) {
             checkActive(context);
             auto response = co_await tools.invoke({invocation, call}, context);
             checkActive(context);
             if (response.result.callId != call.callId || response.status == ToolResult::Status::Cancelled)
                 throw std::runtime_error{"The tool exchange did not complete."};
+            response.result.policy.restrictWith(context.input_policy);
+            round.policy.restrictWith(response.result.policy);
             round.exchanges.push_back({std::move(call), std::move(response)});
         }
         completed.push_back(std::move(round));
         if (checkpoint)
             co_await checkpoint();
         appendRound(request.messages, completed.back(), true);
+        request.input_policy.restrictWith(completed.back().policy);
         request.continuation = std::move(result.continuation);
         for (const auto &state : request.continuation)
             if (state.origin != request.model || state.execution != context.id)

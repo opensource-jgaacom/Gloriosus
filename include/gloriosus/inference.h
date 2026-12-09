@@ -22,6 +22,7 @@ struct InferenceRequest {
     std::vector<ToolDefinition> tools;
     InferenceOptions options;
     std::vector<ProviderState> continuation; ///< Only compatible, authorized state.
+    ContentPolicy input_policy; ///< Policy inherited from the included context.
 };
 
 /** @brief Incremental output for a single invocation.
@@ -49,6 +50,7 @@ struct InferenceResult {
     FinishReason finish_reason = FinishReason::Unknown;
     QString native_finish_reason;
     std::vector<ProviderState> continuation;
+    ContentPolicy output_policy; ///< The strictest policy inherited from model inputs.
 };
 
 } // namespace gloriosus

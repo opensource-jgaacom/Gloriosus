@@ -332,9 +332,17 @@ public:
                     << ", private deployment=" << (target.provider.deployment == ProviderConfig::Deployment::LocalServer)
                     << ", streaming=" << request.options.streaming.value_or(false);
 
+        auto output_policy = request.input_policy;
+        output_policy.restrictWith(context.input_policy);
+        for (const auto &message : request.messages)
+            for (const auto &part : message.content)
+                if (const auto *result = std::get_if<ToolResultContent>(&part))
+                    output_policy.restrictWith(result->policy);
+        const bool content_logging = output_policy.retention == ContentRetention::PersistentAllowed;
+        const SessionLog no_content_log;
         Attempt attempt{id, context.id, request.model, policy.purpose, policy.conversation, 0};
         const auto output_tokens = *request.options.max_output_tokens;
-        AccountingSink sink(events, attempt, output_tokens, deadline, session_log_, streaming, log_id);
+        AccountingSink sink(events, attempt, output_tokens, deadline, content_logging ? session_log_ : no_content_log, streaming, log_id);
         openai::Dispatch dispatch{policy.external_endpoints, policy.budget.request_bytes, policy.budget.response_bytes,
             policy.budget.inactivity,
             [&](const QByteArray &body) {
@@ -344,7 +352,7 @@ public:
                 sink.start();
                 LFLOG_DEBUG << "Dispatching inference " << log_id
                             << " with " << output_tokens << " reserved output tokens";
-                if (session_log_.tracePrivateData())
+                if (content_logging && session_log_.tracePrivateData())
                     session_log_.trace(QStringLiteral("Inference %1 outbound JSON").arg(id.value.toString(QUuid::WithoutBraces)),
                                        QString::fromUtf8(body));
             }};
@@ -368,7 +376,8 @@ public:
             } else if (stopped()) {
                 failure = std::make_exception_ptr(std::runtime_error{"Inference exceeded its execution deadline."});
             } else {
-                failure = std::current_exception();
+                failure = content_logging ? std::current_exception() :
+                    std::make_exception_ptr(std::runtime_error{"Inference with restricted content failed."});
             }
         }
         timer.stop();
@@ -380,6 +389,7 @@ public:
         }
         if (failure)
             std::rethrow_exception(failure);
+        result.output_policy.restrictWith(output_policy);
         co_return result;
     }
 

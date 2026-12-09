@@ -98,6 +98,7 @@ public:
     bool chargeTool(ExecutionId id, qsizetype bytes, bool begin);
     Lease acquire(ExecutionId id, const ModelId &model);
     void cancel(ExecutionId id);
+    bool cancelled(ExecutionId id) const;
     void retire(ExecutionId id);
 
 private:

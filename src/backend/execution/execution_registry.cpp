@@ -86,6 +86,12 @@ void Registry::cancel(ExecutionId id)
         execution->second->stop.request_stop();
 }
 
+bool Registry::cancelled(ExecutionId id) const
+{
+    const auto it = active_.find(id.value);
+    return it != active_.end() && it->second->stop.stop_requested();
+}
+
 void Registry::retire(ExecutionId id)
 {
     cancel(id);

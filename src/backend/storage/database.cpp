@@ -156,6 +156,15 @@ constexpr std::array migrations{
             secret TEXT NOT NULL
         ) STRICT;
     )sql",
+    R"sql(
+        CREATE TABLE web_search_statistics (
+            source_id TEXT NOT NULL,
+            timestamp INTEGER NOT NULL,
+            success INTEGER NOT NULL CHECK(success IN (0, 1)),
+            latency_ms INTEGER NOT NULL CHECK(latency_ms >= 0)
+        ) STRICT;
+        CREATE INDEX web_search_statistics_source_time ON web_search_statistics(source_id, timestamp);
+    )sql",
 };
 constexpr int current_version = migrations.size();
 

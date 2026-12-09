@@ -46,7 +46,7 @@ flatpak run eu.lastviking.Gloriosus \
   --log-file run.log --log-level debug
 ```
 
-Relative log paths resolve under the selected profile’s `data/logs/` directory, or under the app’s standard data location in the default profile. File logging appends to the selected file. Open Settings → Logging to configure stdout, file, and in-app log levels for the next launch. CLI overrides apply to the current process. Stdout defaults to Info, file logging defaults to None, and the in-app level defaults to Debug in debug builds and Info in other builds. The Log pane retains the latest 1,000 messages in memory for the current session.
+Relative log paths resolve under the selected profile’s `data/logs/` directory, or under the app’s standard data location in the default profile. File logging truncates the selected file at startup by default. Clear **Truncate existing log file at startup** in **Settings → Logging** to append to it on the next launch. The same page sets the stdout, file, and in-app log levels. CLI overrides apply to the current process. Stdout defaults to Info, file logging defaults to None, and the in-app level defaults to Debug in debug builds and Info in other builds. The Log pane retains the latest 1,000 messages in memory for the current session.
 
 ### MCP servers
 
@@ -54,3 +54,5 @@ Open **Tools → Add MCP server**. Save the connection, enable the server, choos
 
 - **Network** requires a stateless MCP 2026-07-28 Streamable HTTP endpoint. Authentication supports X-API-Key, Bearer API key, or Basic on HTTPS. Unauthenticated HTTP is available for literal loopback addresses.
 - **Stdio** uses an absolute executable and arguments entered as a JSON string array. On Linux, Bubblewrap must be available to isolate the process. The sandbox exposes the selected executable and system runtime without network or home-directory access. Pass needed credentials through explicitly allowlisted environment variables. If the enclosing sandbox prevents Bubblewrap from establishing isolation, stdio is unavailable.
+
+See the [web search setup guide](doc/WebSearch.md) for providers, proxy overrides and SearXNG configuration.

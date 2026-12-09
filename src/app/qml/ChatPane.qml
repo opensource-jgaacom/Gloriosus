@@ -15,6 +15,20 @@ Pane {
     property real composerHeight: 90
     property bool enterToSend: true
     property string pendingSettings: ""
+    property string lastPresentedApproval: ""
+
+    onApprovalChatKeysChanged: Qt.callLater(presentCurrentApproval)
+    onVisibleChanged: Qt.callLater(presentCurrentApproval)
+
+    function presentCurrentApproval(): void {
+        if (!visible || !approvals || approvalDialog.visible || settingsDialog.visible)
+            return
+        const request = approvals.requests.find(entry => entry.chat === chat.currentChat)
+        if (!request || request.id === lastPresentedApproval)
+            return
+        lastPresentedApproval = request.id
+        approvalDialog.showChat(chat.currentChat)
+    }
     signal sidebarWidthAdjusted(real width)
     signal openModelsRequested
 
@@ -23,6 +37,9 @@ Pane {
     function openApprovals(key: string): void {
         pendingSettings = ""
         chat.selectChat(key)
+        const request = approvals?.requests.find(entry => entry.chat === key)
+        if (request)
+            lastPresentedApproval = request.id
         approvalDialog.showChat(key)
     }
 
@@ -41,6 +58,7 @@ Pane {
 
     Connections {
         target: pane.chat
+        function onCurrentChatChanged(): void { Qt.callLater(pane.presentCurrentApproval) }
         function onChatSettingsChanged() { pane.openPendingSettings() }
     }
 
@@ -66,18 +84,23 @@ Pane {
         id: view
         required property string content
         property bool markdown: false
+        property bool allowCopy: true
 
         Layout.fillWidth: true
         textFormat: markdown ? TextEdit.RichText : TextEdit.PlainText
         wrapMode: TextEdit.Wrap
         readOnly: true
-        selectByMouse: true
-        selectByKeyboard: true
-        activeFocusOnTab: true
+        selectByMouse: allowCopy
+        selectByKeyboard: allowCopy
+        activeFocusOnTab: allowCopy
+        onAllowCopyChanged: {
+            if (!allowCopy)
+                deselect()
+        }
 
         // Streaming updates must not discard text the user is selecting to copy.
         Binding on text {
-            when: view.selectionStart === view.selectionEnd
+            when: !view.allowCopy || view.selectionStart === view.selectionEnd
             value: view.markdown ? ChatMarkdown.render(view.content, view.font) : view.content
             restoreMode: Binding.RestoreNone
         }
@@ -286,6 +309,7 @@ Pane {
                             required property string answer
                             required property string reasoning
                             required property string statusText
+                            required property bool restrictedContent
 
                             readonly property bool answerStarted: answer.trim().length > 0
                             property bool reasoningExpanded: !answerStarted
@@ -331,6 +355,7 @@ Pane {
                                     objectName: message.userMessage ? "" : "chatReasoningText"
                                     visible: reasoningToggle.visible && message.reasoningExpanded
                                     content: message.reasoning
+                                    allowCopy: !message.restrictedContent
                                     color: message.palette.text
                                     selectionColor: message.palette.highlight
                                     selectedTextColor: message.palette.highlightedText
@@ -344,6 +369,7 @@ Pane {
                                     objectName: message.userMessage ? "chatUserText" : "chatAnswerText"
                                     visible: message.answerStarted
                                     content: message.answer
+                                    allowCopy: !message.restrictedContent
                                     markdown: !message.userMessage
                                     color: message.palette.text
                                     selectionColor: message.palette.highlight
@@ -519,6 +545,7 @@ Pane {
     ApprovalDialog {
         id: approvalDialog
         objectName: "chatApprovalDialog"
+        onClosed: Qt.callLater(pane.presentCurrentApproval)
         approvals: pane.approvals
         uiScale: pane.uiScale
         width: Math.min(pane.width, 540 * pane.uiScale)
@@ -528,6 +555,7 @@ Pane {
 
     ChatSettingsDialog {
         id: settingsDialog
+        onClosed: Qt.callLater(pane.presentCurrentApproval)
         chat: pane.chat
         uiScale: pane.uiScale
         width: Math.min(pane.width, 520 * pane.uiScale)

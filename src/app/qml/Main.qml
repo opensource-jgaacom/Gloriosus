@@ -18,6 +18,7 @@ ApplicationWindow {
     required property ModelCatalog modelCatalog
     required property McpModel mcpModel
     required property ProxyModel proxyModel
+    required property SearchModel searchModel
     required property string defaultInternalLevel
     required property string builtInToolsMarkdown
     property bool luauAvailable: false
@@ -357,6 +358,7 @@ ApplicationWindow {
             SettingsPane {
                 id: settingsPane
                 proxyModel: window.proxyModel
+                searchModel: window.searchModel
                 approvals: window.approvalModel
                 factoryRootPrompt: window.factoryRootPrompt
                 builtInToolsMarkdown: window.builtInToolsMarkdown

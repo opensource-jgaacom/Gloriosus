@@ -17,10 +17,9 @@ public:
     QCoro::Task<void> update(ConversationSummary summary) const;
     QCoro::Task<void> begin(ConversationSummary summary, int position, Message prompt,
                             ConversationExecution execution) const;
-    QCoro::Task<void> checkpointRounds(ConversationId id, int position, ExecutionId execution,
-                                      std::vector<ToolRound> rounds) const;
-    QCoro::Task<void> finish(ConversationSummary summary, int position, Message reply,
-                             ConversationExecution execution) const;
+    QCoro::Task<void> checkpointRounds(ConversationId id, int position, const ConversationExecution &execution) const;
+    QCoro::Task<void> finish(ConversationSummary summary, int position, const Message &reply,
+                             const ConversationExecution &execution) const;
     QCoro::Task<void> remove(ConversationId id) const;
 
 private:

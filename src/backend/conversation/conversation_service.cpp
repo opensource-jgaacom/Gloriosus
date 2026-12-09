@@ -127,12 +127,13 @@ qsizetype transcript_size(const Conversation &conversation)
     return size;
 }
 
-std::vector<Message> text_history(const Conversation &conversation)
+std::vector<Message> text_history(const Conversation &conversation, ContentPolicy &policy)
 {
     std::vector<Message> messages;
     for (std::size_t turn = 0; turn < conversation.executions.size(); ++turn) {
         const auto &execution = conversation.executions[turn];
-        if (execution.outcome != Outcome::Completed)
+        if (execution.outcome != Outcome::Completed || std::ranges::any_of(execution.retention_markers,
+            [](const auto &marker) { return marker.derived_answer; }))
             continue;
         auto reply = conversation.messages[turn * 2 + 1];
         std::erase_if(reply.content, [](const Content &part) {
@@ -141,20 +142,64 @@ std::vector<Message> text_history(const Conversation &conversation)
         if (reply.content.empty() && execution.tool_rounds.empty())
             continue;
         messages.push_back(conversation.messages[turn * 2]);
-        for (const auto &round : execution.tool_rounds)
+        for (const auto &round : execution.tool_rounds) {
             agent::appendRound(messages, round, false);
-        if (!reply.content.empty())
+            policy.restrictWith(roundContentPolicy(round));
+        }
+        if (!reply.content.empty()) {
+            policy.restrictWith(execution.reply_policy);
             messages.push_back(std::move(reply));
+        }
     }
     return messages;
+}
+
+void releaseExecutionContent(ConversationExecution &state, Message &reply)
+{
+    std::erase_if(state.tool_rounds, [&](const ToolRound &round) {
+        const auto policy = roundContentPolicy(round);
+        if (policy.retention != ContentRetention::ExecutionOnly)
+            return false;
+        for (const auto &exchange : round.exchanges) {
+            const auto &result = exchange.result;
+            state.retention_markers.push_back({result.result.policy.providers.isEmpty() ? policy.providers :
+                result.result.policy.providers, result.status, policy.retention});
+        }
+        return true;
+    });
+    if (state.outcome == Outcome::Completed && state.reply_policy.retention != ContentRetention::PersistentAllowed) {
+        // Only final user-facing text follows the chat storage policy.
+        std::erase_if(reply.content, [](const Content &part) {
+            return !std::holds_alternative<TextContent>(part);
+        });
+        if (!reply.content.empty())
+            state.reply_policy.retention = ContentRetention::PersistentAllowed;
+    }
+    if (state.reply_policy.retention == ContentRetention::ExecutionOnly) {
+        const auto status = state.outcome == Outcome::Completed ? ToolResult::Status::Completed
+            : state.outcome == Outcome::Cancelled ? ToolResult::Status::Cancelled : ToolResult::Status::Failed;
+        state.retention_markers.push_back({state.reply_policy.providers, status, state.reply_policy.retention, true});
+        state.reply_policy = {};
+        reply.content.clear();
+    }
+}
+
+bool keepsSessionContent(const Conversation &conversation)
+{
+    return std::ranges::any_of(conversation.executions, [](const auto &state) {
+        return state.reply_policy.retention == ContentRetention::SessionOnly ||
+            std::ranges::any_of(state.tool_rounds, [](const auto &round) {
+                return roundContentPolicy(round).retention == ContentRetention::SessionOnly;
+            });
+    });
 }
 
 class ReplySink final : public IInferenceEventSink {
 public:
     ReplySink(ConversationId conversation, ExecutionId execution, InferenceId invocation,
-              const ModelId &model, Message &reply, IEventSource &events)
+              const ModelId &model, Message &reply, IEventSource &events, ContentRetention retention)
         : conversation_{conversation}, execution_{execution}, invocation_{invocation},
-          model_{model}, reply_{reply}, events_{events} {}
+          model_{model}, reply_{reply}, events_{events}, retention_{retention} {}
 
     QCoro::Task<void> publish(InferenceEvent event, std::stop_token cancellation) override
     {
@@ -168,8 +213,11 @@ public:
         } else if (const auto *part = std::get_if<Content>(&payload); part && readable(*part)) {
             set(event.part, *part);
         }
-        emit events_.eventReceived({BackendEvent::Output{
-            execution_, conversation_, reply_.id, std::move(event), invocation_, model_}});
+        if (retention_ == ContentRetention::PersistentAllowed)
+            emit events_.eventReceived({BackendEvent::Output{
+                execution_, conversation_, reply_.id, std::move(event), invocation_, model_}});
+        else
+            emit events_.eventReceived({BackendEvent::MessageChanged{conversation_, reply_.id}});
     }
 
 private:
@@ -201,6 +249,7 @@ private:
     const ModelId &model_;
     Message &reply_;
     IEventSource &events_;
+    ContentRetention retention_;
     std::set<quint64> slots_;
 };
 
@@ -361,9 +410,10 @@ public:
         if (chat.persistent()) {
             if (chat.unsaved_reply)
                 co_await save_reply(chat);
-            stored = co_await history_.load(id);
+            if (conversation.executions.empty())
+                stored = co_await history_.load(id);
         }
-        const auto &previous = chat.persistent() ? stored : conversation;
+        const auto &previous = chat.persistent() && conversation.executions.empty() ? stored : conversation;
         if (previous.executions.size() >= max_turns || transcript_size(previous) >= max_transcript)
             throw std::invalid_argument{"This chat has reached its session limit. Start a new chat to continue."};
 
@@ -389,9 +439,9 @@ public:
             budget.per_attempt_output_tokens = budget.output_tokens;
             budget.output_tokens *= budget.attempts;
             budget.tool_calls = agent::max_tool_calls;
+            budget.tool_duration = 60s;
             budget.tool_bytes = 1152 * 1024;
-            if (std::ranges::any_of(permissions, [](const auto &tool) { return tool.id.name_space.startsWith("mcp."); }))
-                budget.tool_duration = 20s;
+
         }
         const auto execution = registry_.registerExecution({
             .storage = options.storage,
@@ -412,7 +462,8 @@ public:
         }
         const MessageId prompt{QUuid::createUuid()};
         const MessageId reply{QUuid::createUuid()};
-        auto history = text_history(previous);
+        ContentPolicy input_policy;
+        auto history = text_history(previous, input_policy);
         auto root = expand_root(options, descriptor, catalog);
         if (!root.text.isEmpty())
             history.insert(history.begin(), Message{{QUuid::createUuid()}, Message::Role::System,
@@ -420,7 +471,7 @@ public:
         history.push_back({prompt, Message::Role::User, std::move(message.content)});
         message.options.streaming = true;
         InferenceRequest request{*model, Operation::Generate, std::move(history), {Modality::Text},
-            {}, std::move(message.options), {}};
+            {}, std::move(message.options), {}, std::move(input_policy)};
 
         auto summary = previous.summary;
         summary.options.model = *model;
@@ -428,7 +479,8 @@ public:
         ConversationExecution state{execution, reply, {}, false, {}};
         if (chat.persistent()) {
             co_await history_.begin(summary, int(previous.executions.size()), request.messages.back(), state);
-            conversation = std::move(stored);
+            if (conversation.executions.empty())
+                conversation = std::move(stored);
         }
         conversation.summary = std::move(summary);
         conversation.messages.push_back(request.messages.back());
@@ -535,7 +587,11 @@ private:
             {{QStringLiteral("native.time"), QStringLiteral("date_calculate")}},
             {{QStringLiteral("native.time"), QStringLiteral("convert_timezone")}},
             {{QStringLiteral("native.compute"), QStringLiteral("execute_luau")},
-                static_cast<quint32>(ToolEffect::RestrictedComputation)}
+                static_cast<quint32>(ToolEffect::RestrictedComputation)},
+            {{QStringLiteral("native.web"), QStringLiteral("search_sources")}},
+            {{QStringLiteral("native.web"), QStringLiteral("search")},
+                quint32(ToolEffect::NetworkAccess) | quint32(ToolEffect::FinancialCost), {}, true, true,
+                quint32(NetworkRoute::Direct) | quint32(NetworkRoute::Http) | quint32(NetworkRoute::Socks5)}
         };
         if (web_enabled_ && web_enabled_())
             permissions.push_back({{QStringLiteral("native.web"), QStringLiteral("fetch")},
@@ -606,12 +662,14 @@ private:
         const auto execution_log_id = log_id(state.id, chat.persistent());
         const agent::Infer infer = [&](InferenceId invocation, InferenceRequest request) -> QCoro::Task<InferenceResult> {
             LFLOG_TRACE << "Chat execution " << execution_log_id << " starting inference " << log_id(invocation, chat.persistent());
+            state.reply_policy = request.input_policy;
             reply.content.clear();
             emit events_.eventReceived({BackendEvent::MessageChanged{conversation_id, reply.id}});
-            ReplySink sink{conversation_id, state.id, invocation, model, reply, events_};
+            ReplySink sink{conversation_id, state.id, invocation, model, reply, events_, state.reply_policy.retention};
             const auto started_at = QDateTime::currentDateTimeUtc();
             const auto start = std::chrono::steady_clock::now();
-            auto result = co_await inference_.infer(invocation, std::move(request), sink, ExecutionContext{state.id, {}, {}});
+            auto result = co_await inference_.infer(invocation, std::move(request), sink, ExecutionContext{state.id, {}, {}, state.reply_policy});
+            state.reply_policy.restrictWith(result.output_policy);
             log_completion(session_log_, invocation, state, conversation.summary.options.title, started_at,
                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start),
                 result.statistics);
@@ -632,7 +690,7 @@ private:
                     if (chat.persistent()) {
                         checkpoint = [&] {
                             return history_.checkpointRounds(conversation_id, int(conversation.executions.size() - 1),
-                                                             state.id, state.tool_rounds);
+                                                             state);
                         };
                     }
                     result = co_await agent::run(*tools_, ExecutionContext{state.id, access->cancellation, access->deadline},
@@ -654,11 +712,12 @@ private:
                 }
             }
         } catch (const std::exception &exception) {
-            state.outcome = state.cancellation_requested ? Outcome::Cancelled : Outcome::Failed;
+            state.outcome = (state.cancellation_requested || registry_.cancelled(state.id)) ? Outcome::Cancelled : Outcome::Failed;
             if (state.outcome == Outcome::Failed) {
                 // Inference errors contain validation or transport diagnostics, never server response text.
-                LFLOG_ERROR << "Chat execution " << execution_log_id << " failed: " << exception.what();
-                error = QString::fromUtf8(exception.what());
+                error = state.reply_policy.retention == ContentRetention::PersistentAllowed
+                    ? QString::fromUtf8(exception.what()) : status("Inference with restricted content failed.");
+                LFLOG_ERROR << "Chat execution " << execution_log_id << " failed: " << error.toStdString();
                 state.detail = error;
             }
         }
@@ -669,6 +728,7 @@ private:
             LFLOG_DEBUG << "Chat execution " << execution_log_id << " completed with "
                         << reply.content.size() << " readable content parts";
         }
+        releaseExecutionContent(state, reply);
         retire(state.id);
         conversation.summary.updated_at = QDateTime::currentMSecsSinceEpoch();
         if (chat.persistent()) {
@@ -681,7 +741,7 @@ private:
         }
         const BackendEvent changed{BackendEvent::MessageChanged{conversation_id, reply.id}};
         const BackendEvent finished{BackendEvent::ExecutionFinished{state.id, *state.outcome, std::move(error)}};
-        if (chat.persistent() && !chat.unsaved_reply) {
+        if (chat.persistent() && !chat.unsaved_reply && !keepsSessionContent(conversation)) {
             conversation.messages.clear();
             conversation.executions.clear();
         }

@@ -99,10 +99,25 @@ Outcome decode_outcome(int outcome)
     throw std::runtime_error{"Invalid stored conversation outcome."};
 }
 
-QString encode_rounds(const std::vector<ToolRound> &rounds)
+QString encode_rounds(const ConversationExecution &execution)
 {
     QJsonArray rows;
-    for (const auto &round : rounds) {
+    const auto append_marker = [&](const RetentionMarker &marker) {
+        rows.append(QJsonObject{{"retention", int(marker.retention)}, {"status", int(marker.status)},
+            {"providers", QJsonArray::fromStringList(marker.providers)}, {"answer", marker.derived_answer}});
+    };
+    for (const auto &marker : execution.retention_markers)
+        append_marker(marker);
+    for (const auto &round : execution.tool_rounds) {
+        const auto policy = roundContentPolicy(round);
+        if (!contentMayPersist(policy.retention, StoragePolicy::Persistent)) {
+            for (const auto &exchange : round.exchanges) {
+                const auto &result = exchange.result;
+                append_marker({result.result.policy.providers.isEmpty() ? policy.providers : result.result.policy.providers,
+                               result.status, policy.retention});
+            }
+            continue;
+        }
         QJsonArray assistant;
         QJsonArray exchanges;
         for (const auto &part : round.assistant)
@@ -123,9 +138,16 @@ QString encode_rounds(const std::vector<ToolRound> &rounds)
                 {"error", tool.result.error}};
             if (tool.tool)
                 exchange.insert("tool", QJsonArray{tool.tool->name_space, tool.tool->name});
+            if (!tool.result.policy.providers.isEmpty())
+                exchange.insert("providers", QJsonArray::fromStringList(tool.result.policy.providers));
             exchanges.append(exchange);
         }
         rows.append(QJsonObject{{"assistant", assistant}, {"exchanges", exchanges}});
+    }
+    if (execution.outcome && !contentMayPersist(execution.reply_policy.retention, StoragePolicy::Persistent)) {
+        const auto status = execution.outcome == Outcome::Completed ? ToolResult::Status::Completed
+            : execution.outcome == Outcome::Cancelled ? ToolResult::Status::Cancelled : ToolResult::Status::Failed;
+        append_marker({execution.reply_policy.providers, status, execution.reply_policy.retention, true});
     }
     const auto encoded = QJsonDocument(rows).toJson(QJsonDocument::Compact);
     if (encoded.size() > 2 * 1024 * 1024)
@@ -133,18 +155,35 @@ QString encode_rounds(const std::vector<ToolRound> &rounds)
     return QString::fromUtf8(encoded);
 }
 
-std::vector<ToolRound> decode_rounds(const QString &data)
+void decode_rounds(const QString &data, ConversationExecution &execution)
 {
     const auto invalid = [] { return std::runtime_error{"Invalid stored tool exchanges."}; };
     if (data.size() > 2 * 1024 * 1024)
         throw invalid();
     const auto document = QJsonDocument::fromJson(data.toUtf8());
-    if (!document.isArray() || document.array().size() > 3)
+    if (!document.isArray() || document.array().size() > 12)
         throw invalid();
-    std::vector<ToolRound> rounds;
     QSet<QString> ids;
     for (const auto &row : document.array()) {
         const auto stored = row.toObject();
+        if (const auto retention = stored.value("retention"); !retention.isUndefined()) {
+            const auto policy = retention.toInt(-1);
+            const auto status = stored.value("status").toInt(-1);
+            if (policy < int(ContentRetention::SessionOnly) || policy > int(ContentRetention::ExecutionOnly) ||
+                status < 0 || status > int(ToolResult::Status::LimitExceeded))
+                throw invalid();
+            QStringList providers;
+            for (const auto &provider : stored.value("providers").toArray()) {
+                if (!provider.isString() || provider.toString().size() > 256)
+                    throw invalid();
+                providers.append(provider.toString());
+            }
+            execution.retention_markers.push_back({std::move(providers), ToolResult::Status(status),
+                ContentRetention(policy), stored.value("answer").toBool()});
+            continue;
+        }
+        if (execution.tool_rounds.size() >= 3)
+            throw invalid();
         ToolRound round;
         const auto assistant = stored.value("assistant").toArray();
         const auto exchanges = stored.value("exchanges").toArray();
@@ -174,6 +213,11 @@ std::vector<ToolRound> decode_rounds(const QString &data)
                     throw invalid();
                 result.tool = ToolId{identity.at(0).toString(), identity.at(1).toString()};
             }
+            for (const auto &provider : exchange.value("providers").toArray()) {
+                if (!provider.isString() || provider.toString().size() > 256)
+                    throw invalid();
+                result.result.policy.providers.append(provider.toString());
+            }
             for (const auto &part : parts) {
                 const auto contents = part.toObject();
                 if (const auto text = contents.value("text"); text.isString())
@@ -185,9 +229,8 @@ std::vector<ToolRound> decode_rounds(const QString &data)
             }
             round.exchanges.push_back({{id, alias, args.toObject()}, std::move(result)});
         }
-        rounds.push_back(std::move(round));
+        execution.tool_rounds.push_back(std::move(round));
     }
-    return rounds;
 }
 
 } // namespace
@@ -231,7 +274,8 @@ QCoro::Task<Conversation> History::load(ConversationId id) const
             const bool unfinished = turns.isNull(5);
             result.executions.push_back({{read_id(turns, 1)}, reply,
                 unfinished ? Outcome::Failed : decode_outcome(turns.integer(5)), false,
-                unfinished ? interrupted : turns.text(6), decode_rounds(turns.text(7))});
+                unfinished ? interrupted : turns.text(6)});
+            decode_rounds(turns.text(7), result.executions.back());
         }
         auto parts = db.prepare(R"sql(
             SELECT turn, position, reasoning, text FROM conversation_reply_parts WHERE conversation_id=?
@@ -281,37 +325,44 @@ QCoro::Task<void> History::begin(ConversationSummary summary, int position, Mess
         });
 }
 
-QCoro::Task<void> History::checkpointRounds(ConversationId id, int position, ExecutionId execution,
-                                            std::vector<ToolRound> rounds) const
+QCoro::Task<void> History::checkpointRounds(ConversationId id, int position,
+                                             const ConversationExecution &execution) const
 {
+    auto rounds = encode_rounds(execution);
     return database_task(path_, "save completed tool round", Access::Write,
-        [id, position, execution, rounds = std::move(rounds)](Database &db) {
+        [id, position, execution = execution.id, rounds = std::move(rounds)](Database &db) {
             db.write(R"sql(
                 UPDATE conversation_turns SET tool_rounds=?
                 WHERE conversation_id=? AND position=? AND execution_id=? AND outcome IS NULL
-            )sql", encode_rounds(rounds), key(id), position, key(execution));
+            )sql", rounds, key(id), position, key(execution));
             if (db.changes() != 1)
                 throw std::runtime_error{"The completed tool exchange could not be saved."};
         });
 }
 
-QCoro::Task<void> History::finish(ConversationSummary summary, int position, Message reply,
-                                 ConversationExecution execution) const
+QCoro::Task<void> History::finish(ConversationSummary summary, int position, const Message &reply,
+                                 const ConversationExecution &execution) const
 {
+    auto rounds = encode_rounds(execution);
+    auto contents = contentMayPersist(execution.reply_policy.retention, summary.options.storage)
+        ? reply.content : std::vector<Content>{};
+    const bool withheld_answer = !contentMayPersist(execution.reply_policy.retention, StoragePolicy::Persistent) ||
+        std::ranges::any_of(execution.retention_markers, &RetentionMarker::derived_answer);
     return database_task(path_, "save conversation reply", Access::Write,
-        [summary = std::move(summary), position, reply = std::move(reply), execution = std::move(execution)]
+        [summary = std::move(summary), position, contents = std::move(contents), id = execution.id,
+         outcome = execution.outcome.value(), detail = withheld_answer ? QString{} : execution.detail, rounds = std::move(rounds)]
         (Database &db) {
             if (summary.options.storage != StoragePolicy::Persistent)
                 throw std::invalid_argument{"Only persistent replies can be stored."};
             db.write(R"sql(
                 UPDATE conversation_turns SET outcome=?, detail=?, tool_rounds=?
                 WHERE conversation_id=? AND position=? AND execution_id=? AND outcome IS NULL
-            )sql", encode_outcome(execution.outcome.value()), execution.detail, encode_rounds(execution.tool_rounds), key(summary.id),
-                position, key(execution.id));
+            )sql", encode_outcome(outcome), detail, rounds, key(summary.id),
+                position, key(id));
             if (db.changes() != 1)
                 throw std::runtime_error{"The conversation turn could not be finalized."};
             int part = 0;
-            for (const auto &content : reply.content) {
+            for (const auto &content : contents) {
                 const auto *reasoning = std::get_if<ReasoningContent>(&content);
                 db.write("INSERT INTO conversation_reply_parts VALUES (?, ?, ?, ?, ?)",
                     key(summary.id), position, part++, int(reasoning != nullptr),

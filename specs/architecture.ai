@@ -243,3 +243,8 @@ SHOULD backend subcomponents as needed: conversation, agent, inference, media, s
 SHOULD inference adapters separate: openai, anthropic, openai-compatible, whisper.
 MUST not generate empty scaffolding.
 MUST update both architecture documents when architectural decisions change.
+
+[external_content_retention]
+MUST keep content retention (PersistentAllowed, SessionOnly, ExecutionOnly), provenance, security classification and execution storage independent. Effective retention is the intersection of content restrictions and execution storage permissions. SessionOnly expires with the applicable backend session; ExecutionOnly expires when the originating execution terminates, including failure and cancellation.
+MUST enforce centrally at every persistence boundary, including transcripts, checkpoints, exports, caches, summaries, assets, documents, workflow output, temporary files and logs. Private-data logging cannot override provider limits. Keep diagnostics and approval records free of restricted payloads.
+MUST propagate the strictest source retention through application-controlled transformations, in-flight inference and tool rounds. Follow tools.ai for retention of completed model answer text in chat. Preserve provider provenance independently. Fetching a URL independently grants no rights over the original search result. Do not claim secure erasure of RAM, swap or crash dumps.

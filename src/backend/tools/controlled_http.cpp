@@ -95,14 +95,16 @@ bool publicAddress(const QHostAddress &address)
     return false;
 }
 
-QUrl publicUrl(const QString &input)
+QUrl publicUrl(const QString &input, bool plain_http)
 {
     const QUrl url{input, QUrl::StrictMode};
     const auto host = url.host(QUrl::FullyEncoded);
+    const auto scheme = plain_http ? "http" : "https";
+    const auto port = plain_http ? 80 : 443;
     if (input.size() > 4096 || url.toEncoded().size() > 4096 ||
-        !url.isValid() || url.scheme() != "https" || url.hasFragment() || url.authority().contains(u'@') ||
-        (url.port() != -1 && url.port() != 443))
-        throw std::invalid_argument{"A public HTTPS URL on port 443 is required."};
+        !url.isValid() || url.scheme() != scheme || url.hasFragment() || url.authority().contains(u'@') ||
+        (url.port() != -1 && url.port() != port))
+        throw std::invalid_argument{plain_http ? "A public HTTP URL on port 80 is required." : "A public HTTPS URL on port 443 is required."};
     QHostAddress ip;
     if (ip.setAddress(host)) {
         if (!publicAddress(ip))
@@ -119,8 +121,16 @@ QUrl publicUrl(const QString &input)
 
 void validateDestination(const QUrl &url, const ProxyRoute &route, HttpPurpose purpose)
 {
-    publicUrl(url.toString(QUrl::FullyEncoded));
-    if (purpose == HttpPurpose::PublicFetch && route.kind != NetworkRoute::Direct)
+    if (purpose == HttpPurpose::ConfiguredLocalSearch) {
+        QHostAddress address;
+        if (!url.isValid() || url.hasFragment() || url.authority().contains(u'@') ||
+            (url.scheme() != "http" && url.scheme() != "https") || !address.setAddress(url.host()) ||
+            !address.isLoopback() || route.kind != NetworkRoute::Direct)
+            throw std::invalid_argument{"Configured local search requires a direct loopback endpoint."};
+        return;
+    }
+    publicUrl(url.toString(QUrl::FullyEncoded), purpose == HttpPurpose::PublicHttpFetch);
+    if ((purpose == HttpPurpose::PublicFetch || purpose == HttpPurpose::PublicHttpFetch) && route.kind != NetworkRoute::Direct)
         throw std::invalid_argument{"Public fetch requires a direct route to verify the destination address."};
     if (route.remote_dns) {
         auto proxy_host = route.proxy.hostName();
@@ -133,10 +143,10 @@ void validateDestination(const QUrl &url, const ProxyRoute &route, HttpPurpose p
 }
 
 QCoro::Task<HttpResponse> controlledHttps(QUrl url, ProxyRoute route, HttpPurpose purpose,
-    QByteArray bearer, ExecutionContext context, std::function<QCoro::Task<void>()> check)
+    QByteArray bearer, ExecutionContext context, std::function<QCoro::Task<void>()> check, HttpOptions options)
 {
     const bool test = purpose == HttpPurpose::ConnectionTest;
-    const auto *method = test ? "HEAD" : "GET";
+    const auto *method = test ? "HEAD" : (options.json.isEmpty() ? "GET" : "POST");
     const auto *route_type = route.kind == NetworkRoute::Http ? "HTTP CONNECT"
                            : route.kind == NetworkRoute::Socks5 ? "SOCKS5" : "direct";
     const auto *stage = "destination validation";
@@ -151,7 +161,7 @@ QCoro::Task<HttpResponse> controlledHttps(QUrl url, ProxyRoute route, HttpPurpos
         validateDestination(url, route, purpose);
         const auto expires = *context.deadline;
         auto connect_url = url;
-        if (!route.remote_dns) {
+        if (!route.remote_dns && purpose != HttpPurpose::ConfiguredLocalSearch) {
             stage = "destination DNS";
             // Pin the verified address while retaining the original TLS name and HTTP authority.
             const auto address = co_await resolve(url, context);
@@ -162,22 +172,40 @@ QCoro::Task<HttpResponse> controlledHttps(QUrl url, ProxyRoute route, HttpPurpos
         if (check)
             co_await check();
         requireActive(context);
-        const bool search = purpose == HttpPurpose::ScopedService;
+        const bool search = purpose == HttpPurpose::ScopedService || purpose == HttpPurpose::ConfiguredLocalSearch;
+        if (options.json.size() > 8192 || (!search && !options.json.isEmpty()) ||
+            bearer.size() > 2048 || bearer.contains('\r') || bearer.contains('\n') ||
+            (purpose == HttpPurpose::ConfiguredLocalSearch && !bearer.isEmpty()))
+            throw std::invalid_argument{"The HTTPS request options are unsupported."};
         QNetworkRequest request{connect_url};
         request.setPeerVerifyName(url.host(QUrl::FullyEncoded));
         auto tls = QSslConfiguration::defaultConfiguration();
         tls.setPeerVerifyMode(QSslSocket::VerifyPeer);
         request.setSslConfiguration(tls);
         request.setRawHeader("Host", url.authority(QUrl::FullyEncoded).toLatin1());
-        request.setRawHeader("Accept", search ? "application/json" : "text/plain, application/json");
+        request.setRawHeader("User-Agent", "Gloriosus/0.1 (desktop AI client; https://github.com/opensource-jgaacom/Gloriosus)");
+        request.setRawHeader("Accept", options.format == HttpFormat::Mcp ? "application/json, text/event-stream" :
+            options.format == HttpFormat::Html ? "text/html" : search ? "application/json" :
+            "text/markdown, text/plain;q=0.9, text/html;q=0.8, application/json;q=0.7");
         request.setRawHeader("Accept-Encoding", "identity");
         request.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
         request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
         request.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
         request.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
         request.setAttribute(QNetworkRequest::AuthenticationReuseAttribute, QNetworkRequest::Manual);
-        if (!bearer.isEmpty() && search)
-            request.setRawHeader("Authorization", "Bearer " + bearer);
+        if (!bearer.isEmpty() && search) {
+            if (options.authentication == HttpCredential::BraveKey)
+                request.setRawHeader("X-Subscription-Token", bearer);
+            else
+                request.setRawHeader("Authorization", "Bearer " + bearer);
+        }
+        if (options.format == HttpFormat::Mcp) {
+            request.setRawHeader("MCP-Protocol-Version", "2025-06-18");
+            request.setRawHeader("Mcp-Method", "tools/call");
+            request.setRawHeader("Mcp-Name", "web_search_exa");
+        }
+        if (!options.json.isEmpty())
+            request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
 
         // Per-request ownership isolates both connection and authentication caches
         // across configurations, destinations and private/public executions.
@@ -185,7 +213,8 @@ QCoro::Task<HttpResponse> controlledHttps(QUrl url, ProxyRoute route, HttpPurpos
         network.setProxy(route.proxy);
         stage = "HTTP transfer";
         LFLOG_TRACE << "Controlled HTTPS request dispatched: method=" << method << ", route=" << route_type;
-        auto *reply = test ? network.head(request) : network.get(request);
+        auto *reply = test ? network.head(request) : options.json.isEmpty()
+            ? network.get(request) : network.post(request, options.json);
         QObject::connect(reply, &QNetworkReply::sslErrors, reply, [&](const QList<QSslError> &errors) {
             const auto codes = QMetaEnum::fromType<QSslError::SslError>();
             for (const auto &error : errors)
@@ -219,7 +248,11 @@ QCoro::Task<HttpResponse> controlledHttps(QUrl url, ProxyRoute route, HttpPurpos
             if (response.media_type.isEmpty()) {
                 response.media_type = reply->rawHeader("Content-Type").split(';').constFirst().trimmed().toLower();
                 const auto encoding = reply->rawHeader("Content-Encoding").trimmed().toLower();
-                if ((response.media_type != "application/json" && (search || response.media_type != "text/plain")) ||
+                const auto type = response.media_type;
+                const bool allowed_type = options.format == HttpFormat::Mcp ? type == "application/json" || type == "text/event-stream"
+                    : options.format == HttpFormat::Html ? type == "text/html"
+                    : type == "application/json" || (!search && (type == "text/plain" || type == "text/markdown" || type == "text/html"));
+                if (!allowed_type ||
                     (!encoding.isEmpty() && encoding != "identity")) {
                     stage = "response media type or encoding";
                     throw std::runtime_error{"The response media type or encoding is unsupported."};

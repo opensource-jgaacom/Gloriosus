@@ -40,7 +40,7 @@ add_test(NAME sse_parser COMMAND sse_parser_test)
 set_tests_properties(sse_parser PROPERTIES TIMEOUT 5)
 
 qt_add_executable(inference_test inference_test.cpp)
-target_link_libraries(inference_test PRIVATE gloriosus-backend Qt6::Network)
+target_link_libraries(inference_test PRIVATE gloriosus-backend Qt6::Network QCoro6::Core)
 add_test(NAME inference COMMAND inference_test)
 set_tests_properties(inference PROPERTIES TIMEOUT 15)
 
@@ -75,6 +75,7 @@ add_test(NAME mcp COMMAND mcp_test "$<TARGET_FILE:mcp_stdio_fixture>")
 set_tests_properties(mcp PROPERTIES TIMEOUT 20)
 
 qt_add_executable(network_proxy_test network_proxy_test.cpp)
+target_compile_definitions(network_proxy_test PRIVATE GLORIOSUS_DEFAULT_SEARCH_PROVIDER="${GLORIOSUS_DEFAULT_SEARCH_PROVIDER}")
 target_link_libraries(network_proxy_test PRIVATE gloriosus-backend Qt6::Network QCoro6::Core ${CMAKE_DL_LIBS})
 add_test(NAME network_proxy COMMAND network_proxy_test)
 set_tests_properties(network_proxy PROPERTIES TIMEOUT 20)
