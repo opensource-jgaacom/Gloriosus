@@ -9,7 +9,7 @@
 MUST security > privacy > convenience.
 MUST keep Qt Quick UI responsive; native C++20/QCoro.
 MUST prefer simple readable code and minimal dependencies.
-MUST implement only needed components; no placeholder framework or empty class hierarchy.
+MUST implement only needed components; no placeholder framework or empty class hierarchy. The minimal document-result pass-through contract in web-search.ai is an explicit incremental deliverable.
 MUST preserve existing build, profile, logging and test conventions.
 MUST support offline operation; no telemetry.
 
@@ -168,6 +168,7 @@ MUST coroutine loop: build context -> authorize actual inference payload -> infe
 MUST bound execution steps, tokens, time, tool calls and resources.
 MUST use normalized model results; no provider-specific control flow in agent loop.
 MUST treat tool outputs and model requests as untrusted.
+MUST follow network-proxy.ai for controlled proxy routing and web-search.ai for search/fetch, inbound validation and document-result handling.
 MUST follow tools.ai for canonical namespaced tool identity, common gateway, native and network tools, MCP transports, approval and agent loop integration.
 MUST follow prompts.ai for user-owned root templates, inheritance, authorized macro expansion and execution snapshots.
 PHASE1 native and MCP tools with explicit policy and approval enforcement.
@@ -222,7 +223,7 @@ v 2. Provider configuration, model registry, manual overrides and optional disco
 v 3. Backend-local execution registry, common inference service, Generic OpenAI-compatible multi-model llama-server inference and statistics collection/persistence. Backend supports both JSON and SSE Chat Completions.
 v 4. In-memory streaming chat, reasoning display, cancellation.
 v 5. SQLite conversation history, temporary/private conversations.
-6. MCP, agent loop and approvals: common tool contracts/gateway and prompts; safe internal tools including restricted Luau; controlled network tools; agent loop and UI; MCP stdio and stateless Streamable HTTP last. Follow tools.ai and prompts.ai.
+6. MCP, agent loop and approvals: common tool contracts/gateway and prompts; safe internal tools including restricted Luau; proxy support before expanded controlled network tools; agent loop and UI; MCP stdio and stateless Streamable HTTP last. Follow tools.ai and prompts.ai.
 7. Simple helper model assignments and structured inference.
 8. Local Whisper dictation and timestamped transcription.
 9. Anthropic Messages and OpenAI Responses adapters.
