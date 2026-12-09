@@ -2,6 +2,7 @@
 
 #include <gloriosus/logging.h>
 
+#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QHostInfo>
 #include <QJsonArray>
@@ -164,13 +165,20 @@ public:
     {
         if (enabled_ && !enabled_())
             co_return std::vector<ToolDescriptor>{};
-        std::vector<ToolDescriptor> tools{descriptor("fetch", "Fetch UTF-8 text or JSON from a public HTTPS URL.", "url", 2048)};
+        co_return builtInTools();
+    }
+
+    std::vector<ToolDescriptor> builtInTools() const override
+    {
+        std::vector<ToolDescriptor> tools{descriptor("fetch", "Fetch UTF-8 text or JSON from a public HTTPS URL.", "url", 2048,
+            QCoreApplication::translate("BuiltInTools", "Asks a public website for plain text or data. The site receives the requested address, including any information in the link."))};
         if (search_) {
-            auto tool = descriptor("search", "Search using the configured service and return its UTF-8 JSON response.", "query", 512);
+            auto tool = descriptor("search", "Search using the configured service and return its UTF-8 JSON response.", "query", 512,
+                QCoreApplication::translate("BuiltInTools", "Sends search words to the chosen search service and brings back its results. The service can see those words."));
             tool.revision = searchRevision();
             tools.push_back(std::move(tool));
         }
-        co_return tools;
+        return tools;
     }
 
     ToolTarget prepare(const ToolId &id, const QJsonObject &args) const override
@@ -194,12 +202,13 @@ public:
     }
 
 private:
-    static ToolDescriptor descriptor(const char *id, const char *description, const char *field, int max)
+    static ToolDescriptor descriptor(const char *id, const char *description, const char *field, int max,
+                                     QString user_description)
     {
         return {{QStringLiteral("native.web"), QString::fromLatin1(id)}, QString::fromLatin1(description),
             {{"type", "object"}, {"additionalProperties", false}, {"required", QJsonArray{field}},
              {"properties", QJsonObject{{field, QJsonObject{{"type", "string"}, {"minLength", 1}, {"maxLength", max}}}}}},
-            QStringLiteral("1"), static_cast<quint32>(ToolEffect::NetworkAccess)};
+            QStringLiteral("1"), static_cast<quint32>(ToolEffect::NetworkAccess), std::move(user_description)};
     }
 
     QUrl endpoint(const ToolId &id, const QJsonObject &args) const

@@ -28,6 +28,7 @@ struct ToolDescriptor {
     QJsonObject input_schema;
     QString revision;
     quint32 effects = static_cast<quint32>(ToolEffect::Unknown);
+    QString user_description = {}; ///< Plain-language help for the built-in tools page.
 };
 
 /** @brief Execution-scoped alias mapping; never resolve by display name. */

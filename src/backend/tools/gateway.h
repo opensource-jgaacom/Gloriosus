@@ -19,6 +19,7 @@ public:
 
     void addProvider(QString name_space, std::shared_ptr<IToolProvider> provider);
     void removeProvider(const QString &name_space);
+    std::vector<ToolDescriptor> builtInTools() const;
     void forget(ExecutionId execution);
     void forgetConversation(ConversationId id) { approvals_.forgetConversation(id); }
     bool matches(ExecutionId execution, InferenceId inference, const std::vector<ToolDefinition> &definitions) const;

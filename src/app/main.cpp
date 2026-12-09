@@ -96,6 +96,40 @@ int fail(const QString &message)
     return 2;
 }
 
+QString securityImpact(quint32 effects)
+{
+    using gloriosus::ToolEffect;
+    constexpr auto medium_effects = static_cast<quint32>(ToolEffect::RestrictedComputation)
+        | static_cast<quint32>(ToolEffect::ReadMemory);
+    if (effects == 0)
+        return QCoreApplication::translate("BuiltInTools", "Low");
+    if ((effects & ~medium_effects) == 0)
+        return QCoreApplication::translate("BuiltInTools", "Medium");
+    return QCoreApplication::translate("BuiltInTools", "High");
+}
+
+QString markdownCell(QString text)
+{
+    return text.simplified().replace(u'\\', QStringLiteral("\\\\")).replace(u'|', QStringLiteral("\\|"));
+}
+
+QString builtInToolsMarkdown(const gloriosus::tools::Gateway &tools)
+{
+    QString markdown = QCoreApplication::translate("BuiltInTools", "Which tools a chat can use depends on your settings and the chat’s permissions.");
+    markdown += QStringLiteral("\n\n| %1 | %2 | %3 |\n| --- | --- | --- |\n")
+        .arg(markdownCell(QCoreApplication::translate("BuiltInTools", "Tool name")),
+             markdownCell(QCoreApplication::translate("BuiltInTools", "Security impact")),
+             markdownCell(QCoreApplication::translate("BuiltInTools", "What it does")));
+
+    for (const auto &tool : tools.builtInTools()) {
+        const auto &description = tool.user_description.isEmpty() ? tool.description : tool.user_description;
+        markdown += QStringLiteral("| `%1` | %2 | %3 |\n")
+            .arg(markdownCell(tool.id.name_space + u'/' + tool.id.name),
+                 markdownCell(securityImpact(tool.effects)), markdownCell(description));
+    }
+    return markdown;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -261,9 +295,13 @@ int main(int argc, char **argv)
     tools.addProvider(QStringLiteral("native.web"), gloriosus::tools::controlledWeb({}, web_enabled));
 #ifdef Q_OS_LINUX
     const auto worker_path = QDir(QCoreApplication::applicationDirPath()).filePath("gloriosus-luau-worker");
-    const auto worker_verified = QCoro::waitFor(gloriosus::tools::verifyLuauWorker(worker_path));
-    if (worker_verified)
-        tools.addProvider(QStringLiteral("native.compute"), gloriosus::tools::restrictedLuau(worker_path, true));
+    const auto luau_available = QCoro::waitFor(gloriosus::tools::verifyLuauWorker(worker_path));
+    if (luau_available) {
+        const auto luau_enabled = [&settings] { return settings.value("tools/luauEnabled", true).toBool(); };
+        tools.addProvider(QStringLiteral("native.compute"), gloriosus::tools::restrictedLuau(worker_path, true, luau_enabled));
+    }
+#else
+    constexpr bool luau_available = false;
 #endif
 
     const auto mcp = gloriosus::mcp::make_service(database_path, events, tools);
@@ -319,6 +357,8 @@ int main(int argc, char **argv)
         {"mcpModel", QVariant::fromValue(&mcp_model)},
         {"chatModel", QVariant::fromValue(&chat_model)},
         {"approvalModel", QVariant::fromValue(&approval_model)},
+        {"builtInToolsMarkdown", builtInToolsMarkdown(tools)},
+        {"luauAvailable", luau_available},
         {"defaultInternalLevel", default_internal_level},
         {"qtVersion", QString::fromLatin1(qVersion())}
     });

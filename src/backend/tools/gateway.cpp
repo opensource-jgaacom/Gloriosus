@@ -11,6 +11,7 @@
 #include <QScopedValueRollback>
 
 #include <algorithm>
+#include <iterator>
 #include <stdexcept>
 
 namespace gloriosus::tools {
@@ -91,6 +92,19 @@ void Gateway::addProvider(QString name_space, std::shared_ptr<IToolProvider> pro
 void Gateway::removeProvider(const QString &name_space)
 {
     providers_.remove(name_space);
+}
+
+std::vector<ToolDescriptor> Gateway::builtInTools() const
+{
+    std::vector<ToolDescriptor> catalog;
+    for (auto it = providers_.cbegin(); it != providers_.cend(); ++it) {
+        if (it.key().startsWith(QStringLiteral("native."))) {
+            auto descriptors = it.value()->builtInTools();
+            catalog.insert(catalog.end(), std::make_move_iterator(descriptors.begin()),
+                           std::make_move_iterator(descriptors.end()));
+        }
+    }
+    return catalog;
 }
 
 void Gateway::forget(ExecutionId execution)

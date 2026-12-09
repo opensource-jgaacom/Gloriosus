@@ -14,6 +14,9 @@ class IToolProvider {
 public:
     virtual ~IToolProvider() = default;
 
+    /** @brief Built-in help catalog, independent of execution permissions. */
+    virtual std::vector<ToolDescriptor> builtInTools() const { return {}; }
+
     /** @brief Discover bounded descriptors for a configured provider instance. */
     virtual QCoro::Task<std::vector<ToolDescriptor>> discover(
         ExecutionContext context) = 0;

@@ -19,13 +19,17 @@ Pane {
     property bool enterToSend: true
     property ApprovalModel approvals
     property bool permissionsReset: false
+    property string builtInToolsMarkdown
+    property bool luauAvailable: false
+    property Component mcpPage
+    property Component modelsPage
+    property Component logViewerPage
 
+    readonly property bool compactNavigation: width < 460 * uiScale
     readonly property var themes: Themes.entries
     readonly property int themeIndex: Math.max(0, themes.findIndex(theme => theme.id === themeId))
 
     signal enterToSendRequested(bool enabled)
-    signal logRequested()
-    signal mcpRequested()
     signal scaleRequested(int value)
     signal sidebarRequested(bool collapsed)
     signal themeRequested(string themeId)
@@ -35,12 +39,15 @@ Pane {
     readonly property var sections: [
         { heading: qsTr("Preferences"), pages: [
             { id: "general", icon: "settings", name: qsTr("General") },
-            { id: "inference", icon: "models", name: qsTr("Inference") },
+            { id: "inference", icon: "network", name: qsTr("Inference") },
+            { id: "models", icon: "models", name: qsTr("Models") },
             { id: "appearance", icon: "appearance", name: qsTr("Appearance") },
             { id: "notifications", icon: "notifications", name: qsTr("Notifications") },
             { id: "voice", icon: "voice", name: qsTr("Voice") },
             { id: "logging", icon: "log", name: qsTr("Logging") },
+            { id: "log-viewer", icon: "terminal", name: qsTr("Log viewer") },
             { id: "events", icon: "events", name: qsTr("Events") },
+            { id: "hub", icon: "hub", name: qsTr("Hub") },
             { id: "data", icon: "data", name: qsTr("Data") }
         ] },
         { heading: qsTr("Tools"), pages: [
@@ -67,6 +74,7 @@ Pane {
         location: pane.preferencesUrl
         category: "tools"
         property bool webEnabled: false
+        property bool luauEnabled: true
     }
 
     Connections {
@@ -89,6 +97,42 @@ Pane {
         contentItem: Label {
             text: qsTr("Tools will ask again the next time they need one of these permissions.")
             wrapMode: Text.Wrap
+        }
+    }
+
+    Dialog {
+        id: builtInToolsDialog
+        objectName: "builtInToolsDialog"
+        readonly property Item overlay: Overlay.overlay
+        anchors.centerIn: overlay
+        width: Math.min(800 * pane.uiScale, Math.max(0, (overlay?.width ?? pane.width) - 24 * pane.uiScale))
+        height: Math.min(540 * pane.uiScale, Math.max(0, (overlay?.height ?? pane.height) - 24 * pane.uiScale))
+        padding: 12 * pane.uiScale
+        modal: true
+        focus: true
+        title: qsTr("Built-in tools")
+        standardButtons: Dialog.Close
+
+        contentItem: ScrollView {
+            id: toolsScroll
+            clip: true
+            contentWidth: Math.max(availableWidth, 520 * pane.uiScale)
+
+            TextEdit {
+                width: toolsScroll.contentWidth
+                text: pane.builtInToolsMarkdown
+                textFormat: TextEdit.MarkdownText
+                color: builtInToolsDialog.palette.text
+                selectionColor: builtInToolsDialog.palette.highlight
+                selectedTextColor: builtInToolsDialog.palette.highlightedText
+                font: builtInToolsDialog.font
+                wrapMode: TextEdit.Wrap
+                readOnly: true
+                selectByMouse: true
+                selectByKeyboard: true
+                activeFocusOnTab: true
+                Accessible.name: builtInToolsDialog.title
+            }
         }
     }
 
@@ -155,7 +199,8 @@ Pane {
             ScrollView {
                 id: navigation
                 Layout.fillHeight: true
-                Layout.preferredWidth: Math.min(196 * pane.uiScale, pane.width * 0.39)
+                Layout.preferredWidth: pane.compactNavigation ? 52 * pane.uiScale
+                    : Math.min(196 * pane.uiScale, pane.width * 0.39)
                 contentWidth: availableWidth
                 ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
                 clip: true
@@ -181,6 +226,7 @@ Pane {
                                 spacing: 2 * pane.uiScale
 
                                 Label {
+                                    visible: !pane.compactNavigation
                                     text: group.modelData.heading
                                     font.bold: true
                                     padding: 6 * pane.uiScale
@@ -199,7 +245,7 @@ Pane {
                                         icon.width: 18 * pane.uiScale
                                         icon.height: 18 * pane.uiScale
                                         uiScale: pane.uiScale
-                                        compact: false
+                                        compact: pane.compactNavigation
                                         highlighted: pane.section === modelData.id
                                         onClicked: pane.section = modelData.id
                                         onActiveFocusChanged: {
@@ -223,63 +269,88 @@ Pane {
                 color: pane.palette.mid
             }
 
-            ScrollView {
-                id: content
+            Item {
                 Layout.fillHeight: true
                 Layout.fillWidth: true
-                contentWidth: availableWidth
-                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
                 clip: true
 
-                ColumnLayout {
-                    width: content.availableWidth
-                    spacing: 12 * pane.uiScale
+                Loader {
+                    anchors.fill: parent
+                    visible: pane.section === "mcp"
+                    sourceComponent: pane.mcpPage
+                }
 
-                    Label {
-                        Layout.fillWidth: true
-                        Layout.margins: 12 * pane.uiScale
-                        text: pane.sectionName
-                        font.bold: true
-                        font.pointSize: pane.font.pointSize * 1.35
-                        wrapMode: Text.Wrap
-                    }
+                Loader {
+                    anchors.fill: parent
+                    visible: pane.section === "models"
+                    sourceComponent: pane.modelsPage
+                }
 
-                    Frame {
-                        id: card
-                        Layout.fillWidth: true
-                        Layout.maximumWidth: 840 * pane.uiScale
-                        Layout.leftMargin: 12 * pane.uiScale
-                        Layout.rightMargin: 12 * pane.uiScale
-                        Layout.bottomMargin: 12 * pane.uiScale
-                        padding: 12 * pane.uiScale
+                Loader {
+                    anchors.fill: parent
+                    visible: pane.section === "log-viewer"
+                    sourceComponent: pane.logViewerPage
+                }
 
-                        background: Rectangle {
-                            color: card.palette.base
-                            border.color: card.palette.mid
-                            radius: Themes.cornerRadius * pane.uiScale
+                FeaturePane {
+                    anchors.fill: parent
+                    visible: pane.section === "hub"
+                    objectName: "pane-hub"
+                    title: qsTr("Hub")
+                    description: qsTr("Organize workflows and scheduled tasks. This feature is being developed.")
+                    uiScale: pane.uiScale
+                }
+
+                ScrollView {
+                    id: content
+                    anchors.fill: parent
+                    visible: pane.section !== "mcp" && pane.section !== "models"
+                        && pane.section !== "log-viewer" && pane.section !== "hub"
+                    contentWidth: availableWidth
+                    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                    clip: true
+
+                    ColumnLayout {
+                        width: content.availableWidth
+                        spacing: 12 * pane.uiScale
+
+                        Label {
+                            Layout.fillWidth: true
+                            Layout.margins: 12 * pane.uiScale
+                            text: pane.sectionName
+                            font.bold: true
+                            font.pointSize: pane.font.pointSize * 1.35
+                            wrapMode: Text.Wrap
                         }
 
-                        Loader {
-                            width: card.availableWidth
-                            sourceComponent: pane.section === "mcp" ? mcpPage
-                                : pane.section === "data" ? dataPage
-                                : pane.section === "built-in" ? builtInPage
-                                : pane.section === "logging" ? loggingPage
-                                : pane.section === "inference" ? inferencePage
-                                : pane.section === "appearance" ? appearancePage
-                                : pane.section === "general" ? generalPage : emptyPage
+                        Frame {
+                            id: card
+                            Layout.fillWidth: true
+                            Layout.maximumWidth: 840 * pane.uiScale
+                            Layout.leftMargin: 12 * pane.uiScale
+                            Layout.rightMargin: 12 * pane.uiScale
+                            Layout.bottomMargin: 12 * pane.uiScale
+                            padding: 12 * pane.uiScale
+
+                            background: Rectangle {
+                                color: card.palette.base
+                                border.color: card.palette.mid
+                                radius: Themes.cornerRadius * pane.uiScale
+                            }
+
+                            Loader {
+                                width: card.availableWidth
+                                sourceComponent: pane.section === "data" ? dataPage
+                                    : pane.section === "built-in" ? builtInPage
+                                    : pane.section === "logging" ? loggingPage
+                                    : pane.section === "inference" ? inferencePage
+                                    : pane.section === "appearance" ? appearancePage
+                                    : pane.section === "general" ? generalPage : emptyPage
+                            }
                         }
                     }
                 }
             }
-        }
-    }
-
-    Component {
-        id: mcpPage
-        Button {
-            text: qsTr("Open MCP servers")
-            onClicked: pane.mcpRequested()
         }
     }
 
@@ -307,6 +378,24 @@ Pane {
 
         ColumnLayout {
             CheckBox {
+                objectName: "enableLuau"
+                text: qsTr("Enable Luau")
+                checked: toolSettings.luauEnabled
+                enabled: pane.luauAvailable
+                onToggled: {
+                    toolSettings.luauEnabled = checked
+                    toolSettings.setValue("luauEnabled", checked)
+                    toolSettings.sync()
+                }
+            }
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: pane.luauAvailable
+                    ? qsTr("Chats can run short Luau programs in a sandbox.")
+                    : qsTr("The Luau sandbox is unavailable on this system.")
+            }
+            CheckBox {
                 objectName: "enableWebFetch"
                 text: qsTr("Enable public web fetch")
                 checked: toolSettings.webEnabled
@@ -320,6 +409,11 @@ Pane {
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
                 text: qsTr("Tool-capable chats can request public HTTPS pages that serve plain text or JSON. Requests require your approval or a matching remembered grant.")
+            }
+            Button {
+                objectName: "viewAllTools"
+                text: qsTr("View all Tools")
+                onClicked: builtInToolsDialog.open()
             }
         }
     }
@@ -450,7 +544,7 @@ Pane {
 
             Label {
                 Layout.fillWidth: true
-                text: qsTr("Set the in-app log level to Trace to see outbound inference data and incoming reasoning in the Log view.")
+                text: qsTr("Set the in-app log level to Trace to see outbound inference data and incoming reasoning in the Log viewer.")
                 wrapMode: Text.Wrap
             }
 
@@ -547,7 +641,7 @@ Pane {
             Button {
                 Layout.columnSpan: loggingGrid.columns
                 text: qsTr("Open log viewer")
-                onClicked: pane.logRequested()
+                onClicked: pane.section = "log-viewer"
             }
         }
     }

@@ -18,6 +18,8 @@ ApplicationWindow {
     required property ModelCatalog modelCatalog
     required property McpModel mcpModel
     required property string defaultInternalLevel
+    required property string builtInToolsMarkdown
+    property bool luauAvailable: false
     readonly property var scales: [75, 100, 125, 150, 200]
     readonly property int scaleIndex: scales.includes(appearance.scale) ? scales.indexOf(appearance.scale) : 1
     readonly property real uiScale: scales[scaleIndex] / 100
@@ -27,12 +29,9 @@ ApplicationWindow {
     readonly property var featureDestinations: [
         { route: "translate", label: qsTr("Translate"), description: qsTr("Translate text between languages. This feature is being developed.") },
         { route: "image", label: qsTr("Image"), description: qsTr("Generate images from prompts. This feature is being developed.") },
-        { route: "hub", label: qsTr("Hub"), description: qsTr("Organize workflows and scheduled tasks. This feature is being developed.") }
+        { route: "dictation", icon: "voice", label: qsTr("Dictation"), description: qsTr("Turn speech into text. This feature is being developed.") }
     ]
     readonly property var destinations: [{ route: "chat", label: qsTr("Chat") }].concat(featureDestinations, [
-        { route: "tools", label: qsTr("Tools") },
-        { route: "models", label: qsTr("Models") },
-        { route: "log", label: qsTr("Log") },
         { route: "settings", label: qsTr("Settings") }
     ])
 
@@ -304,7 +303,7 @@ ApplicationWindow {
                                     objectName: "nav-" + modelData.route
                                     width: railItems.width
                                     label: modelData.label
-                                    icon.source: "icons/" + modelData.route + ".svg"
+                                    icon.source: "icons/" + (modelData.icon ?? modelData.route) + ".svg"
                                     compact: window.compact
                                     uiScale: window.uiScale
                                     highlighted: window.route === modelData.route
@@ -336,7 +335,10 @@ ApplicationWindow {
                 sidebarWidth: chatLayout.sidebarWidth
                 onSidebarWidthAdjusted: width => chatLayout.sidebarWidth = width
                 uiScale: window.uiScale
-                onOpenModelsRequested: window.route = "models"
+                onOpenModelsRequested: {
+                    settingsPane.section = "models"
+                    window.route = "settings"
+                }
             }
 
             Repeater {
@@ -351,29 +353,12 @@ ApplicationWindow {
                 }
             }
 
-            McpPane {
-                objectName: "pane-tools"
-                mcp: window.mcpModel
-                uiScale: window.uiScale
-                sidebarWidth: mcpLayout.sidebarWidth
-                onSidebarWidthAdjusted: width => mcpLayout.sidebarWidth = width
-            }
-
-            ModelsPane {
-                objectName: "pane-models"
-                uiScale: window.uiScale
-                catalog: window.modelCatalog
-            }
-
-            LogPane {
-                objectName: "pane-log"
-                uiScale: window.uiScale
-                logModel: window.logModel
-            }
-
             SettingsPane {
+                id: settingsPane
                 approvals: window.approvalModel
                 factoryRootPrompt: window.factoryRootPrompt
+                builtInToolsMarkdown: window.builtInToolsMarkdown
+                luauAvailable: window.luauAvailable
                 enterToSend: general.enterToSend
                 onEnterToSendRequested: enabled => general.enterToSend = enabled
                 objectName: "settingsPane"
@@ -395,8 +380,26 @@ ApplicationWindow {
                 sidebarCollapsed: appearance.sidebarCollapsed
                 onScaleRequested: value => appearance.scale = value
                 onSidebarRequested: collapsed => appearance.sidebarCollapsed = collapsed
-                onLogRequested: window.route = "log"
-                onMcpRequested: window.route = "tools"
+
+                mcpPage: McpPane {
+                    objectName: "pane-tools"
+                    mcp: window.mcpModel
+                    uiScale: window.uiScale
+                    sidebarWidth: mcpLayout.sidebarWidth
+                    onSidebarWidthAdjusted: width => mcpLayout.sidebarWidth = width
+                }
+
+                modelsPage: ModelsPane {
+                    objectName: "pane-models"
+                    uiScale: window.uiScale
+                    catalog: window.modelCatalog
+                }
+
+                logViewerPage: LogPane {
+                    objectName: "pane-log"
+                    uiScale: window.uiScale
+                    logModel: window.logModel
+                }
             }
         }
     }
