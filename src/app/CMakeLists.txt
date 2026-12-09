@@ -12,7 +12,7 @@ qt_add_qml_module(gloriosus-ui
     URI Gloriosus
     CLASS_NAME GloriosusQmlPlugin
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/Gloriosus"
-    SOURCES qmltypes.h chatmarkdown.cpp
+    SOURCES qmltypes.h chatmarkdown.cpp proxymodel.h proxymodel.cpp
     QML_FILES
         qml/Main.qml
         qml/ChatPane.qml
@@ -27,6 +27,7 @@ qt_add_qml_module(gloriosus-ui
         qml/FeaturePane.qml
         qml/AboutDialog.qml
         qml/SettingsPane.qml
+        qml/ProxyPane.qml
         qml/LogPane.qml
         qml/ModelsPane.qml
         qml/McpPane.qml
@@ -60,7 +61,7 @@ qt_add_qml_module(gloriosus-ui
 )
 target_link_libraries(gloriosus-ui
     PUBLIC gloriosus-ui-models
-    PRIVATE Qt6::Quick Qt6::QuickControls2
+    PRIVATE Qt6::Quick Qt6::QuickControls2 Qt6::Network gloriosus-backend
 )
 add_custom_target(gloriosus_qmllint DEPENDS gloriosus-ui_qmllint)
 
@@ -75,6 +76,7 @@ target_link_libraries(gloriosus PRIVATE
     gloriosus-backend
     Qt6::Quick
     Qt6::QuickControls2
+    Qt6::Network
     logfault::logfault
 )
 set_target_properties(gloriosus PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")

@@ -37,6 +37,7 @@ struct ToolPermission {
     QStringList destinations; ///< Exact allowed destinations for this execution.
     bool approval_required = false;
     bool public_https = false; ///< Native web tools only; still requires approval of the concrete request.
+    quint32 network_routes = static_cast<quint32>(NetworkRoute::Direct); ///< Opt in to proxy kinds in backend policy.
 };
 
 struct Policy {

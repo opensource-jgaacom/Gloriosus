@@ -37,6 +37,8 @@ struct AdvertisedTool {
     ToolDefinition definition;
 };
 
+enum class NetworkRoute : quint32 { Direct = 1, Http = 2, Socks5 = 4 };
+
 /** @brief Prepared boundary information, derived by a trusted provider from validated arguments.
  *  Disclosure contains every byte of user data sent across the boundary, excluding scoped secrets.
  *  The provider must dispatch the same request and enforce policy again at its actual boundary.
@@ -44,6 +46,9 @@ struct AdvertisedTool {
 struct ToolTarget {
     QString destination;
     QString payload_disclosure;
+    QString route_description;
+    QString route_binding;
+    std::optional<NetworkRoute> route;
     bool operator==(const ToolTarget &) const = default;
 };
 

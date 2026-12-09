@@ -6,6 +6,7 @@
 #include "modelcatalog.h"
 #include "mcpmodel.h"
 #include "themes.h"
+#include "proxymodel.h"
 
 #include <QFont>
 #include <QtQml/qqmlregistration.h>
@@ -55,6 +56,13 @@ struct ModelCatalogQml {
     QML_FOREIGN(ModelCatalog)
     QML_NAMED_ELEMENT(ModelCatalog)
     QML_UNCREATABLE("The application owns the model catalog")
+};
+
+struct ProxyModelQml {
+    Q_GADGET
+    QML_FOREIGN(ProxyModel)
+    QML_NAMED_ELEMENT(ProxyModel)
+    QML_UNCREATABLE("The application owns the proxy model")
 };
 
 struct ThemesQml {

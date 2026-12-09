@@ -78,6 +78,11 @@ Dialog {
             Disclosure { title: qsTr("Tool"); value: dialog.request?.tool ?? "" }
             Disclosure { title: qsTr("Effect"); value: dialog.request?.effects ?? "" }
             Disclosure { title: qsTr("Destination"); value: dialog.request?.destination ?? "" }
+            Disclosure {
+                visible: value.length > 0
+                title: qsTr("Network route")
+                value: dialog.request?.route ?? ""
+            }
             Disclosure { title: qsTr("Arguments"); value: dialog.request?.arguments ?? "" }
             Disclosure { title: qsTr("Outbound request"); value: dialog.request?.payload ?? "" }
 
@@ -87,7 +92,8 @@ Dialog {
                 objectName: "approvalScope"
                 Layout.fillWidth: true
                 enabled: dialog.request?.canRemember ?? false
-                model: [qsTr("Specific request"), qsTr("This tool")]
+                model: dialog.request?.specificOnly
+                    ? [qsTr("Specific request")] : [qsTr("Specific request"), qsTr("This tool")]
                 Accessible.name: qsTr("Remembered permission scope")
             }
 

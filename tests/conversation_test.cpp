@@ -1,4 +1,5 @@
 #include "mcpmodel.h"
+#include "proxymodel.h"
 #include "tools/gateway.h"
 #include "tools/mcp/service.h"
 #include "approvalmodel.h"
@@ -243,10 +244,13 @@ QCoro::Task<void> check_profile_options()
     ApprovalModel approval_model{approvals, source};
     QQmlEngine engine;
     QQmlComponent component{&engine};
+    tools::ProxySettings proxy_settings{directory.filePath("network-proxy.ini")};
+    ProxyModel proxy_model{proxy_settings};
     component.loadFromModule("Gloriosus", "SettingsPane");
     std::unique_ptr<QQuickItem> pane{qobject_cast<QQuickItem *>(component.createWithInitialProperties({
         {"preferencesUrl", QUrl::fromLocalFile(path)}, {"section", QStringLiteral("inference")},
         {"approvals", QVariant::fromValue(&approval_model)},
+        {"proxyModel", QVariant::fromValue(&proxy_model)},
         {"uiScale", 1.5}, {"defaultInternalLevel", QStringLiteral("trace")}, {"scales", QVariantList{100, 150}},
         {"scaleIndex", 1}, {"sidebarCollapsed", false}, {"themeId", QStringLiteral("Coffee")},
         {"colorMode", 1}, {"width", 480}, {"height", 540}
@@ -285,6 +289,43 @@ QCoro::Task<void> check_profile_options()
     QMetaObject::invokeMethod(web, "toggled");
     settings.sync();
     expect(settings.value("tools/webEnabled").toBool(), "Enabling public web fetch did not update the profile.");
+
+    pane->setProperty("section", QStringLiteral("network-proxy"));
+    auto *scope = pane->findChild<QObject *>("proxyScope");
+    auto *mode = pane->findChild<QObject *>("proxyMode");
+    auto *host = pane->findChild<QObject *>("proxyHostname");
+    auto *port = pane->findChild<QObject *>("proxyPort");
+    auto *password = pane->findChild<QObject *>("proxyPassword");
+    auto *username = pane->findChild<QObject *>("proxyUsername");
+    auto *save = pane->findChild<QObject *>("saveProxySettings");
+    auto *probe_url = pane->findChild<QObject *>("proxyTestUrl");
+    auto *probe = pane->findChild<QObject *>("testProxyConnection");
+    expect(scope && mode && host && port && username && password && save && probe_url && probe &&
+        mode->property("currentIndex").toInt() == 0, "Proxy settings did not open with System as the global default.");
+    scope->setProperty("currentIndex", static_cast<int>(tools::ProxyScope::Search));
+    QMetaObject::invokeMethod(scope, "activated", Q_ARG(int, 1));
+    expect(mode->property("currentIndex").toInt() == 0, "The search service did not default to Inherit.");
+    mode->setProperty("currentIndex", static_cast<int>(tools::ProxyMode::Http));
+    QMetaObject::invokeMethod(mode, "activated", Q_ARG(int, 3));
+    host->setProperty("text", QStringLiteral("127.0.0.1"));
+    port->setProperty("text", QStringLiteral("3128"));
+    username->setProperty("text", QStringLiteral("proxy-user"));
+    password->setProperty("text", QStringLiteral("proxy-password"));
+    expect(save->property("enabled").toBool(), "The valid proxy form could not be saved.");
+    QMetaObject::invokeMethod(save, "clicked");
+    const auto saved_proxy = proxy_settings.form(tools::ProxyScope::Search, {});
+    expect(saved_proxy.value("port").toInt() == 3128 && saved_proxy.value("hasCredentials").toBool() &&
+        password->property("text").toString().isEmpty() && username->property("text").toString().isEmpty(),
+        "The form failed to save its route or return credentials to a write-only state.");
+    probe_url->setProperty("text", QStringLiteral("https://127.0.0.1/"));
+    expect(probe->property("enabled").toBool() && proxy_model.testStatus().isEmpty(),
+        "Editing the test URL started a probe automatically.");
+    QMetaObject::invokeMethod(probe, "clicked");
+    expect(!proxy_model.testing() && !proxy_model.testStatus().isEmpty(),
+        "The explicit probe did not reject a local destination.");
+    scope->setProperty("currentIndex", static_cast<int>(tools::ProxyScope::Fetch));
+    QMetaObject::invokeMethod(scope, "activated", Q_ARG(int, 2));
+    expect(mode->property("currentIndex").toInt() == 0, "Search preferences leaked into the fetch form.");
 
     pane->setProperty("section", QStringLiteral("data"));
     auto *reset = pane->findChild<QObject *>("resetToolPermissions");

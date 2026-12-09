@@ -27,6 +27,11 @@ QString digest(const QString &salt, const ToolApproval &approval, const QJsonObj
         qint64(approval.effects), int(decision), int(scope)};
     if (decision == ApprovalDecision::Chat)
         fields.append(approval.conversation->value.toString(QUuid::WithoutBraces));
+    if (!approval.route_binding.isEmpty()) {
+        // Routed web calls can only use exact grants. Give any tool-wide lookup
+        // a distinct digest which cannot be issued by resolve().
+        fields.append(approval.route_binding);
+    }
     if (scope == ApprovalScope::Specific) {
         fields.append(approval.destination);
         const auto request = approval.payload_disclosure.isEmpty()
@@ -199,6 +204,8 @@ QCoro::Task<void> Approvals::resolve(QUuid id, ApprovalDecision decision, Approv
     if ((decision != ApprovalDecision::Deny && decision != ApprovalDecision::Once &&
          decision != ApprovalDecision::Chat && decision != ApprovalDecision::Always) ||
         (scope != ApprovalScope::Specific && scope != ApprovalScope::Tool) ||
+        (scope == ApprovalScope::Tool && !approval.route_binding.isEmpty() &&
+         (decision == ApprovalDecision::Chat || decision == ApprovalDecision::Always)) ||
         (decision == ApprovalDecision::Chat && !approval.can_remember) ||
         (decision == ApprovalDecision::Always && (!approval.can_remember || !approval.persistent_chat)))
         throw std::invalid_argument{"This approval choice is not available."};

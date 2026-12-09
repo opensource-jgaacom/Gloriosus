@@ -54,6 +54,7 @@ QCoro::Task<void> ApprovalModel::refresh()
                 {"id", approval.id.toString(QUuid::WithoutBraces)}, {"chat", chat},
                 {"tool", approval.tool.name_space + u'/' + approval.tool.name},
                 {"destination", approval.destination}, {"effects", effects.join(u'\n')},
+                {"route", approval.route_description}, {"specificOnly", !approval.route_binding.isEmpty()},
                 {"arguments", QString::fromUtf8(QJsonDocument(approval.arguments).toJson(QJsonDocument::Indented)).trimmed()},
                 {"payload", approval.payload_disclosure}, {"canRemember", approval.can_remember},
                 {"canAlways", approval.can_remember && approval.persistent_chat}

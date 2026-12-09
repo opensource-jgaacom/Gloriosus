@@ -24,6 +24,8 @@ struct ToolApproval {
     bool persistent_chat = false;
     bool can_remember = false;
     quint64 sequence = 0; ///< Session ordering only.
+    QString route_description; ///< User-visible route without credentials.
+    QString route_binding; ///< Backend-only identity. Requires specific approvals.
 };
 
 /** @brief Frontend-facing approval queries and decisions.

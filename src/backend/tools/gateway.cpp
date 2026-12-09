@@ -279,12 +279,14 @@ QCoro::Task<ToolResult> Gateway::dispatch(const ToolInvocation &invocation, Exec
     try {
         if (!(co_await unchanged()))
             co_return fail(Status::Unavailable, "Tool definition changed or became unavailable.");
-        const auto target = provider->prepare(tool.id, invocation.call.arguments);
+        const auto target = co_await provider->prepareTarget(tool.id, invocation.call.arguments, scope());
         if (target.destination.size() > 2048 || target.payload_disclosure.size() > 16 * 1024 ||
             (!target.destination.isEmpty() && !allowed->destinations.contains(target.destination) &&
              !(allowed->public_https && tool.id.name_space == "native.web" && target.destination.startsWith("https://"))) ||
             (target.destination.isEmpty() && !target.payload_disclosure.isEmpty()))
             co_return fail(Status::Denied, "Tool destination or disclosure was not authorized.");
+        if (target.route && !(allowed->network_routes & static_cast<quint32>(*target.route)))
+            co_return fail(Status::Denied, "The network route was not authorized.");
         const bool external = !target.destination.isEmpty() || tool.id.name_space.startsWith(QStringLiteral("mcp."));
         constexpr auto unprivileged = static_cast<quint32>(ToolEffect::RestrictedComputation);
         if (external && target.destination.isEmpty())
@@ -292,14 +294,15 @@ QCoro::Task<ToolResult> Gateway::dispatch(const ToolInvocation &invocation, Exec
         if (allowed->approval_required || external || (tool.effects & ~unprivileged)) {
             const auto authorization = co_await approvals_.request({{}, context.id, invocation.inference, call_id,
                 tool.id, tool.revision, target.destination, invocation.call.arguments, tool.effects, target.payload_disclosure,
-                access->conversation, access->storage == StoragePolicy::Persistent},
+                access->conversation, access->storage == StoragePolicy::Persistent, false, 0,
+                target.route_description, target.route_binding},
                 tool.input_schema, {context.id, linked.get_token(), overall});
             if (!approvals_.current(authorization))
                 co_return fail(linked.stop_requested() ? Status::Cancelled : Status::Denied, "Tool approval ended or was denied.");
-            if (!(co_await unchanged()) || provider->prepare(tool.id, invocation.call.arguments) != target)
+            if (!(co_await unchanged()) || (co_await provider->prepareTarget(tool.id, invocation.call.arguments, scope())) != target)
                 co_return fail(Status::Denied, "Tool changed after approval.");
             if (!(co_await approvals_.finalize(authorization)) || !(co_await unchanged()) ||
-                provider->prepare(tool.id, invocation.call.arguments) != target || !approvals_.current(authorization))
+                (co_await provider->prepareTarget(tool.id, invocation.call.arguments, scope())) != target || !approvals_.current(authorization))
                 co_return fail(Status::Denied, "Tool permission changed before dispatch.");
         }
         if (linked.stop_requested() || (overall && Clock::now() >= *overall) || !executions_.toolAccess(context.id))

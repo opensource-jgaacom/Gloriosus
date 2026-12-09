@@ -18,6 +18,7 @@ Pane {
     required property int colorMode
     property bool enterToSend: true
     property ApprovalModel approvals
+    property ProxyModel proxyModel
     property bool permissionsReset: false
     property string builtInToolsMarkdown
     property bool luauAvailable: false
@@ -39,6 +40,7 @@ Pane {
     readonly property var sections: [
         { heading: qsTr("Preferences"), pages: [
             { id: "general", icon: "settings", name: qsTr("General") },
+            { id: "network-proxy", icon: "network", name: qsTr("Network proxy") },
             { id: "inference", icon: "network", name: qsTr("Inference") },
             { id: "models", icon: "models", name: qsTr("Models") },
             { id: "appearance", icon: "appearance", name: qsTr("Appearance") },
@@ -342,6 +344,7 @@ Pane {
                                 width: card.availableWidth
                                 sourceComponent: pane.section === "data" ? dataPage
                                     : pane.section === "built-in" ? builtInPage
+                                    : pane.section === "network-proxy" ? proxyPage
                                     : pane.section === "logging" ? loggingPage
                                     : pane.section === "inference" ? inferencePage
                                     : pane.section === "appearance" ? appearancePage
@@ -370,6 +373,15 @@ Pane {
                 text: pane.permissionsReset ? qsTr("Granted tool permissions were reset.") : (pane.approvals?.error ?? "")
                 wrapMode: Text.Wrap
             }
+        }
+    }
+
+    Component {
+        id: proxyPage
+
+        ProxyPane {
+            uiScale: pane.uiScale
+            proxyModel: pane.proxyModel
         }
     }
 

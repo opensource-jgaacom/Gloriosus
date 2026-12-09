@@ -1,3 +1,4 @@
+#include "proxymodel.h"
 #include "approvalmodel.h"
 #include "chatmodel.h"
 #include "conversation/conversation_service.h"
@@ -289,10 +290,12 @@ int main(int argc, char **argv)
     };
     gloriosus::tools::Approvals approvals{events, database_path};
     const auto web_enabled = [&settings] { return settings.value("tools/webEnabled", false).toBool(); };
+    gloriosus::tools::ProxySettings proxy_settings{QDir(config).filePath("network-proxy.ini")};
+    gloriosus::ProxyModel proxy_model{proxy_settings};
     gloriosus::tools::Gateway tools{executions, approvals, session_log};
     tools.addProvider(QStringLiteral("native.math"), gloriosus::tools::calculator());
     tools.addProvider(QStringLiteral("native.time"), gloriosus::tools::timeTools(executions));
-    tools.addProvider(QStringLiteral("native.web"), gloriosus::tools::controlledWeb({}, web_enabled));
+    tools.addProvider(QStringLiteral("native.web"), gloriosus::tools::controlledWeb({}, web_enabled, &proxy_settings));
 #ifdef Q_OS_LINUX
     const auto worker_path = QDir(QCoreApplication::applicationDirPath()).filePath("gloriosus-luau-worker");
     const auto luau_available = QCoro::waitFor(gloriosus::tools::verifyLuauWorker(worker_path));
@@ -355,6 +358,7 @@ int main(int argc, char **argv)
         {"logModel", QVariant::fromValue(&log_model)},
         {"modelCatalog", QVariant::fromValue(&model_catalog)},
         {"mcpModel", QVariant::fromValue(&mcp_model)},
+        {"proxyModel", QVariant::fromValue(&proxy_model)},
         {"chatModel", QVariant::fromValue(&chat_model)},
         {"approvalModel", QVariant::fromValue(&approval_model)},
         {"builtInToolsMarkdown", builtInToolsMarkdown(tools)},
@@ -367,6 +371,7 @@ int main(int argc, char **argv)
     if (loaded)
         LFLOG_DEBUG << "Application window loaded";
     const auto exit_code = loaded ? app.exec() : fail("Cannot load the application window.");
+    QCoro::waitFor(proxy_model.shutdown());
     QCoro::waitFor(mcp_model.shutdown());
     QCoro::waitFor(approval_model.shutdown());
     QCoro::waitFor(chat_model.shutdown());

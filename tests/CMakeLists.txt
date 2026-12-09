@@ -45,8 +45,9 @@ add_test(NAME inference COMMAND inference_test)
 set_tests_properties(inference PROPERTIES TIMEOUT 15)
 
 qt_add_executable(conversation_test conversation_test.cpp)
+target_include_directories(conversation_test PRIVATE "${PROJECT_SOURCE_DIR}/src/app")
 target_link_libraries(conversation_test PRIVATE
-    gloriosus-backend gloriosus-ui gloriosus-uiplugin QCoro6::Core Qt6::Quick Qt6::QuickControls2 logfault::logfault)
+    gloriosus-backend gloriosus-ui gloriosus-uiplugin QCoro6::Core Qt6::Quick Qt6::QuickControls2 Qt6::Network logfault::logfault)
 add_test(NAME conversation COMMAND conversation_test)
 set_tests_properties(conversation PROPERTIES
     TIMEOUT 10
@@ -72,3 +73,8 @@ target_link_libraries(mcp_test PRIVATE gloriosus-backend Qt6::Network QCoro6::Co
 add_dependencies(mcp_test mcp_stdio_fixture)
 add_test(NAME mcp COMMAND mcp_test "$<TARGET_FILE:mcp_stdio_fixture>")
 set_tests_properties(mcp PROPERTIES TIMEOUT 20)
+
+qt_add_executable(network_proxy_test network_proxy_test.cpp)
+target_link_libraries(network_proxy_test PRIVATE gloriosus-backend Qt6::Network QCoro6::Core ${CMAKE_DL_LIBS})
+add_test(NAME network_proxy COMMAND network_proxy_test)
+set_tests_properties(network_proxy PROPERTIES TIMEOUT 20)

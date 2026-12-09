@@ -19,11 +19,13 @@ add_library(gloriosus-backend STATIC
     storage/database.cpp
     tools/approvals.cpp
     tools/call_log.cpp
+    tools/controlled_http.cpp
     tools/gateway.cpp
     tools/luau_provider.cpp
     tools/mcp/client.cpp
     tools/mcp/service.cpp
     tools/native.cpp
+    tools/network_proxy.cpp
     tools/schema.cpp
     tools/web.cpp
 )

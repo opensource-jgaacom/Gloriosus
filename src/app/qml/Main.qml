@@ -17,6 +17,7 @@ ApplicationWindow {
     required property LogModel logModel
     required property ModelCatalog modelCatalog
     required property McpModel mcpModel
+    required property ProxyModel proxyModel
     required property string defaultInternalLevel
     required property string builtInToolsMarkdown
     property bool luauAvailable: false
@@ -355,6 +356,7 @@ ApplicationWindow {
 
             SettingsPane {
                 id: settingsPane
+                proxyModel: window.proxyModel
                 approvals: window.approvalModel
                 factoryRootPrompt: window.factoryRootPrompt
                 builtInToolsMarkdown: window.builtInToolsMarkdown
