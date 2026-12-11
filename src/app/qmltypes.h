@@ -8,6 +8,7 @@
 #include "themes.h"
 #include "proxymodel.h"
 #include "searchmodel.h"
+#include "voicemodel.h"
 
 #include <QFont>
 #include <QtQml/qqmlregistration.h>
@@ -71,6 +72,13 @@ struct SearchModelQml {
     QML_FOREIGN(SearchModel)
     QML_NAMED_ELEMENT(SearchModel)
     QML_UNCREATABLE("The application owns the search model")
+};
+
+struct VoiceModelQml {
+    Q_GADGET
+    QML_FOREIGN(VoiceModel)
+    QML_NAMED_ELEMENT(VoiceModel)
+    QML_UNCREATABLE("The application owns the voice model")
 };
 
 struct ThemesQml {

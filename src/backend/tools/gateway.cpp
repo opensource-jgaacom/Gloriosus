@@ -1,5 +1,4 @@
 #include "gateway.h"
-#include "call_log.h"
 #include "schema.h"
 
 #include <gloriosus/logging.h>
@@ -214,11 +213,20 @@ QCoro::Task<std::vector<AdvertisedTool>> Gateway::advertise(InferenceId invocati
 QCoro::Task<ToolResult> Gateway::invoke(ToolInvocation invocation, ExecutionContext context)
 {
     LFLOG_TRACE << "Tool gateway received a call";
+    const auto access = executions_.toolAccess(context.id);
+    const bool persistent = access && access->storage == StoragePolicy::Persistent;
     auto result = co_await dispatch(invocation, context);
     result.result.policy.restrictWith(context.input_policy);
-    if (context.input_policy.retention == ContentRetention::PersistentAllowed)
-        traceCall(log_, context.id, invocation.inference, invocation.call, result.status, result.detail, result.tool);
+    log_.call(context.id, invocation, result, context.input_policy.retention, persistent);
     co_return result;
+}
+
+void Gateway::logRejected(const ToolInvocation &invocation, ToolResult::Status status, const QString &detail,
+                          const ExecutionContext &context) const
+{
+    const auto access = executions_.toolAccess(context.id);
+    log_.call(context.id, invocation, {{invocation.call.callId, {}, true, context.input_policy}, status, detail},
+        context.input_policy.retention, access && access->storage == StoragePolicy::Persistent);
 }
 
 QCoro::Task<ToolResult> Gateway::dispatch(const ToolInvocation &invocation, ExecutionContext context)
@@ -313,16 +321,29 @@ QCoro::Task<ToolResult> Gateway::dispatch(const ToolInvocation &invocation, Exec
         constexpr auto unprivileged = static_cast<quint32>(ToolEffect::RestrictedComputation);
         if (external && target.destination.isEmpty())
             co_return fail(Status::Denied, "Tool has no validated destination.");
-        if (allowed->approval_required || external || (tool.effects & ~unprivileged)) {
+        const bool approval_required = allowed->approval_required || external || (tool.effects & ~unprivileged);
+        if (approval_required) {
             stage = "outbound approval";
             LFLOG_TRACE << "Tool gateway requesting outbound approval, network=" << external
                         << ", metered=" << !target.cost_notice.isEmpty();
+            QStringList reasons;
+            if (allowed->approval_required)
+                reasons.append(QStringLiteral("Execution policy requires approval"));
+            if (external)
+                reasons.append(QStringLiteral("External destination"));
+            if (tool.effects & ~unprivileged)
+                reasons.append(QStringLiteral("Declared tool effects require approval"));
+            if (!target.cost_notice.isEmpty())
+                reasons.append(QStringLiteral("Metered request"));
+            if (target.plain_http_fetch)
+                reasons.append(QStringLiteral("Unencrypted HTTP exception"));
             const auto authorization = co_await approvals_.request({{}, context.id, invocation.inference, call_id,
                 tool.id, tool.revision, target.destination, invocation.call.arguments,
                 tool.effects | (target.cost_notice.isEmpty() ? 0u : quint32(ToolEffect::FinancialCost)),
                 target.cost_notice.isEmpty() ? target.payload_disclosure : target.cost_notice + u'\n' + target.payload_disclosure,
                 access->conversation, access->storage == StoragePolicy::Persistent, false, 0,
-                target.route_description, target.route_binding, context.input_policy.retention, {}, !target.cost_notice.isEmpty() || target.plain_http_fetch || target.configured_local_service},
+                target.route_description, target.route_binding, context.input_policy.retention, {}, !target.cost_notice.isEmpty() || target.plain_http_fetch || target.configured_local_service,
+                std::move(reasons)},
                 tool.input_schema, {context.id, linked.get_token(), overall});
             if (!approvals_.current(authorization))
                 co_return fail(linked.stop_requested() ? Status::Cancelled : Status::Denied, "Tool approval ended or was denied.");
@@ -337,6 +358,10 @@ QCoro::Task<ToolResult> Gateway::dispatch(const ToolInvocation &invocation, Exec
             co_return fail(Status::Cancelled, "Tool execution ended.");
         stage = "provider dispatch";
         LFLOG_TRACE << "Tool gateway dispatching authorized call";
+        log_.dispatch(context.id, invocation, tool.id, tool.effects, approval_required
+            ? QStringLiteral("Approval granted and target revalidated")
+            : QStringLiteral("Execution policy allows this tool without prompting"),
+            context.input_policy.retention, access->storage == StoragePolicy::Persistent);
         // Web I/O has its own stage limit. Fallback and inbound reviews wait under the execution deadline.
         const auto dispatch = tool.id.name_space == "native.web"
             ? ExecutionContext{context.id, linked.get_token(), overall, context.input_policy} : scope();

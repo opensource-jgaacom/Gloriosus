@@ -1,5 +1,4 @@
 #include "runtime.h"
-#include "../tools/call_log.h"
 
 #include <gloriosus/logging.h>
 
@@ -55,7 +54,7 @@ void appendRound(std::vector<Message> &messages, const ToolRound &round, bool ac
 }
 
 QCoro::Task<InferenceResult> run(IToolService &tools, ExecutionContext context, InferenceRequest request, std::vector<AdvertisedTool> catalog, std::vector<ToolRound> &completed, const Infer &infer,
-    Checkpoint checkpoint, inference::SessionLog log)
+    Checkpoint checkpoint, RejectedCall rejected_call)
 {
     using Reason = InferenceResult::FinishReason;
     request.tools.clear();
@@ -89,10 +88,11 @@ QCoro::Task<InferenceResult> run(IToolService &tools, ExecutionContext context, 
                 round.assistant.push_back(part);
             }
         }
+        context.input_policy = request.input_policy;
         const auto reject = [&](ToolResult::Status status, const char *detail) {
-            if (request.input_policy.retention == ContentRetention::PersistentAllowed)
+            if (rejected_call)
                 for (const auto &call : calls)
-                    gloriosus::tools::traceCall(log, context.id, invocation, call, status, QString::fromLatin1(detail));
+                    rejected_call({invocation, call}, status, QString::fromLatin1(detail), context);
             throw std::runtime_error{detail};
         };
         LFLOG_TRACE << "Agent inference step " << (step + 1) << " returned " << calls.size() << " tool call(s)";
@@ -106,7 +106,6 @@ QCoro::Task<InferenceResult> run(IToolService &tools, ExecutionContext context, 
         if (calls.empty() || call_ids.size() > max_tool_calls || step + 1 == inference_steps)
             reject(ToolResult::Status::LimitExceeded, "The agent reached its tool call or inference step limit.");
 
-        context.input_policy = request.input_policy;
         for (auto &call : calls) {
             checkActive(context);
             auto response = co_await tools.invoke({invocation, call}, context);

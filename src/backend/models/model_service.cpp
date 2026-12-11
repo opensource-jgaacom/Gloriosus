@@ -381,6 +381,8 @@ public:
         const auto read = [id](Database &db) { return read_connection(db, id); };
         auto connection = co_await database_task(database_path_, "read discovery settings", Access::Read, read);
         const ExecutionId execution{QUuid::createUuid()};
+        LFLOG_DEBUG << "Refreshing model catalog for provider " << uuid(id).toStdString()
+                    << ", discovery enabled=" << connection.config.discovery_enabled;
         emit events_.eventReceived(BackendEvent{BackendEvent::ExecutionStarted{execution, std::nullopt}});
         try {
             auto snapshot = co_await discover(connection.config, connection.secret, cancellation);
@@ -397,6 +399,7 @@ public:
                     throw std::runtime_error{"Model refresh cancelled."};
             };
             co_await database_task(database_path_, "merge discovered models", Access::Write, replace);
+            LFLOG_DEBUG << "Saved refreshed model catalog for provider " << uuid(id).toStdString();
         } catch (const std::exception &error) {
             const auto outcome = cancellation.stop_requested() ? Outcome::Cancelled : Outcome::Failed;
             emit events_.eventReceived(BackendEvent{BackendEvent::ExecutionFinished{

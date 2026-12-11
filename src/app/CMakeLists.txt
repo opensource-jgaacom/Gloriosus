@@ -12,7 +12,7 @@ qt_add_qml_module(gloriosus-ui
     URI Gloriosus
     CLASS_NAME GloriosusQmlPlugin
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/Gloriosus"
-    SOURCES qmltypes.h chatmarkdown.cpp proxymodel.h proxymodel.cpp searchmodel.h searchmodel.cpp
+    SOURCES qmltypes.h chatmarkdown.cpp proxymodel.h proxymodel.cpp searchmodel.h searchmodel.cpp voicemodel.h voicemodel.cpp
     QML_FILES
         qml/Main.qml
         qml/ChatPane.qml
@@ -29,6 +29,9 @@ qt_add_qml_module(gloriosus-ui
         qml/SettingsPane.qml
         qml/ProxyPane.qml
         qml/SearchPane.qml
+        qml/VoicePane.qml
+        qml/WhisperDownload.qml
+        qml/MicrophoneDialog.qml
         qml/LogPane.qml
         qml/ModelsPane.qml
         qml/McpPane.qml
@@ -53,6 +56,10 @@ qt_add_qml_module(gloriosus-ui
         qml/icons/appearance.svg
         qml/icons/notifications.svg
         qml/icons/voice.svg
+        qml/icons/check.svg
+        qml/icons/pause.svg
+        qml/icons/play.svg
+        qml/icons/cancel.svg
         qml/icons/events.svg
         qml/icons/data.svg
         qml/icons/mcp.svg
@@ -61,8 +68,8 @@ qt_add_qml_module(gloriosus-ui
         qml/icons/skills.svg
 )
 target_link_libraries(gloriosus-ui
-    PUBLIC gloriosus-ui-models
-    PRIVATE Qt6::Quick Qt6::QuickControls2 Qt6::Network gloriosus-backend
+    PUBLIC gloriosus-ui-models gloriosus-audio
+    PRIVATE Qt6::Quick Qt6::QuickControls2 Qt6::Network QCoro6::Core gloriosus-backend
 )
 add_custom_target(gloriosus_qmllint DEPENDS gloriosus-ui_qmllint)
 

@@ -79,3 +79,8 @@ target_compile_definitions(network_proxy_test PRIVATE GLORIOSUS_DEFAULT_SEARCH_P
 target_link_libraries(network_proxy_test PRIVATE gloriosus-backend Qt6::Network QCoro6::Core ${CMAKE_DL_LIBS})
 add_test(NAME network_proxy COMMAND network_proxy_test)
 set_tests_properties(network_proxy PROPERTIES TIMEOUT 20)
+
+qt_add_executable(audio_test audio_test.cpp)
+target_link_libraries(audio_test PRIVATE gloriosus-audio Qt6::Network)
+add_test(NAME audio COMMAND audio_test)
+set_tests_properties(audio PROPERTIES TIMEOUT 20)

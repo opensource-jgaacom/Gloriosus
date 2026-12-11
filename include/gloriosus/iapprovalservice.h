@@ -13,6 +13,7 @@ struct ContentReview {
     QByteArray digest; ///< Backend binding to the bounded content and findings.
     QString source;
     QString findings; ///< Plain text, for review in memory only.
+    QStringList reason_categories; ///< Fixed rule labels without content or field names.
 };
 
 
@@ -37,6 +38,7 @@ struct ToolApproval {
     ContentRetention input_retention = ContentRetention::PersistentAllowed;
     std::optional<ContentReview> content_review;
     bool one_shot_only = false;
+    QStringList approval_reasons; ///< Fixed labels for outbound approval policy triggers.
 };
 
 /** @brief Frontend-facing approval queries and decisions.

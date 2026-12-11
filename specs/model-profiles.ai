@@ -19,6 +19,8 @@ MUST verify API behavior for single-model and router deployments against support
 MUST tolerate absent endpoints, missing fields, unsupported versions and malformed metadata; preserve manual configuration.
 MUST use async QCoro for network discovery, with cancellation, deadlines and bounded response sizes; no blocking UI.
 MUST not load/switch an unloaded model solely to classify it automatically; use available metadata or fallback.
+MUST treat the llama.cpp training context as metadata and prefer its effective per-slot context from the model list or /props. Enrich only llama.cpp listings, request router properties only for explicitly loaded models with autoload disabled, and match the exact returned model alias before applying metadata. Missing optional properties leave listing metadata usable.
+SHOULD interpret explicit capability fields or advertised parameters where supported. Metadata can establish tool calling compatibility, while tool availability and approval remain governed by the existing execution policy.
 SHOULD resolve cheaply at discovery/first use; cache by deployment identity and invalidate on configuration or observed model/template changes.
 MUST not send chat content or private data in discovery; obey existing transport/privacy policy.
 

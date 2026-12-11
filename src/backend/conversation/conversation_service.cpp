@@ -694,7 +694,10 @@ private:
                         };
                     }
                     result = co_await agent::run(*tools_, ExecutionContext{state.id, access->cancellation, access->deadline},
-                        std::move(request), std::move(catalog), state.tool_rounds, infer, std::move(checkpoint), session_log_);
+                        std::move(request), std::move(catalog), state.tool_rounds, infer, std::move(checkpoint),
+                        [this](const auto &invocation, auto status, const auto &detail, const auto &context) {
+                            tools_->logRejected(invocation, status, detail, context);
+                        });
                 } else {
                     result = co_await infer(InferenceId{QUuid::createUuid()}, std::move(request));
                     if (result.finish_reason == InferenceResult::FinishReason::ToolCalls)

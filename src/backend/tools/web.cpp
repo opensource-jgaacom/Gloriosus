@@ -297,7 +297,8 @@ private:
             .payload_disclosure = target.cost_notice + u'\n' + target.payload_disclosure, .conversation = access->conversation,
             .persistent_chat = access->storage == StoragePolicy::Persistent, .route_description = target.route_description,
             .route_binding = target.route_binding, .input_retention = context.input_policy.retention,
-            .one_shot_only = true}, {}, context);
+            .one_shot_only = true,
+            .approval_reasons = {QStringLiteral("A separate search source is being used as a fallback")}}, {}, context);
         if (!approvals_.current(permission))
             co_return false;
         co_return co_await approvals_.finalize(permission);

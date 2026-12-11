@@ -70,6 +70,7 @@ QCoro::Task<Approvals::Authorization> Approvals::request(ToolApproval approval, 
     if (pending_.size() >= 32 || context.id != approval.execution || approval.content_review || resetting_) {
         LFLOG_TRACE << "Outbound approval could not be queued, queue full=" << (pending_.size() >= 32)
                     << ", reset active=" << resetting_;
+        log_.approval(approval, QStringLiteral("Request unavailable"));
         co_return Authorization{};
     }
     approval.id = QUuid::createUuid();
@@ -105,6 +106,7 @@ QCoro::Task<Approvals::Authorization> Approvals::request(ToolApproval approval, 
             salt = std::move(state.salt);
             if (state.matches && request.active() && generation == generation_ && !resetting_) {
                 LFLOG_DEBUG << "Outbound approval matched a saved permission";
+                log_.approval(info, QStringLiteral("Reused saved permission"));
                 co_return Authorization{ApprovalDecision::Always, generation, epoch, {}, {}, true};
             }
         } else {
@@ -113,6 +115,7 @@ QCoro::Task<Approvals::Authorization> Approvals::request(ToolApproval approval, 
             const auto tool = digest(salt, info, schema, ApprovalDecision::Chat, ApprovalScope::Tool);
             if (grants != private_grants_.cend() && (grants->contains(specific) || grants->contains(tool))) {
                 LFLOG_DEBUG << "Outbound approval matched an in-memory chat permission";
+                log_.approval(info, QStringLiteral("Reused in-memory chat permission"));
                 co_return Authorization{ApprovalDecision::Chat, generation, -1, {}, info.conversation, true};
             }
         }
@@ -160,22 +163,31 @@ QCoro::Task<void> Approvals::awaitDecision(Request &request)
                 << (request.approval.content_review ? "inbound content" : "outbound tool")
                 << ", deadline ms=" << remaining.count() << ", remembered permission available="
                 << request.approval.can_remember;
+    log_.approval(request.approval, QStringLiteral("Queued"));
     emit events_.eventReceived({BackendEvent::ApprovalsChanged{request.context.id}});
     co_await qCoro(request.wake).waitForTimeout();
 
     pending_.erase(request.approval.id);
-    if (request.context.cancellation.stop_requested())
+    if (request.context.cancellation.stop_requested()) {
         LFLOG_DEBUG << "Approval #" << request.approval.sequence << " cancelled";
-    else if (!request.active())
+        log_.approval(request.approval, QStringLiteral("Cancelled"));
+    } else if (!request.active()) {
         LFLOG_WARN << "Approval #" << request.approval.sequence << " timed out";
-    else if (request.content_decision) {
+        log_.approval(request.approval, QStringLiteral("Timed out"));
+    } else if (request.content_decision) {
         constexpr const char *actions[]{"abort execution", "fail tool", "remove sections", "allow exact content"};
-        LFLOG_DEBUG << "Approval #" << request.approval.sequence << " resolved, action="
-                    << actions[int(*request.content_decision)];
+        const auto *action = actions[int(*request.content_decision)];
+        LFLOG_DEBUG << "Approval #" << request.approval.sequence << " resolved, action=" << action;
+        log_.approval(request.approval, QString::fromLatin1(action));
     } else if (request.decision) {
         constexpr const char *actions[]{"deny", "allow once", "allow in chat", "allow in profile"};
-        LFLOG_DEBUG << "Approval #" << request.approval.sequence << " resolved, action="
-                    << actions[int(request.decision->first)];
+        const auto [decision, scope] = *request.decision;
+        const auto *action = actions[int(decision)];
+        LFLOG_DEBUG << "Approval #" << request.approval.sequence << " resolved, action=" << action;
+        log_.approval(request.approval, QString::fromLatin1(action),
+            decision == ApprovalDecision::Chat || decision == ApprovalDecision::Always
+                ? (scope == ApprovalScope::Specific ? QStringLiteral("specific request") : QStringLiteral("tool"))
+                : QString());
     }
     emit events_.eventReceived({BackendEvent::ApprovalsChanged{request.context.id}});
 }
@@ -183,8 +195,10 @@ QCoro::Task<void> Approvals::awaitDecision(Request &request)
 QCoro::Task<ContentDecision> Approvals::requestContent(ToolApproval approval, ExecutionContext context)
 {
     if (pending_.size() >= 32 || context.id != approval.execution || !approval.content_review ||
-        approval.content_review->digest.size() != 32 || !approval.conversation || resetting_)
+        approval.content_review->digest.size() != 32 || !approval.conversation || resetting_) {
+        log_.approval(approval, QStringLiteral("Content review unavailable"));
         co_return ContentDecision::FailTool;
+    }
     approval.id = QUuid::createUuid();
     approval.can_remember = false;
     Request request{std::move(approval), context, expiry(context), QTimer{}, {}};

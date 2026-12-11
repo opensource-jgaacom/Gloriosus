@@ -60,6 +60,10 @@ bool launch(const QString &program, QStringList args, const QString &root,
             process.waitForFinished(1000);
         }
     }
+    if (profile.exists("data/whisper")) {
+        std::cerr << "Starting the app created a model download directory without a user request\n";
+        return false;
+    }
     if (!loaded || !profile.exists("data/gloriosus.sqlite3")) {
         std::cerr << "Profile startup failed\n" << process.readAll().toStdString();
         return false;

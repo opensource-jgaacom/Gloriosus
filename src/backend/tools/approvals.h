@@ -1,5 +1,7 @@
 #pragma once
 
+#include "call_log.h"
+
 #include <gloriosus/executioncontext.h>
 #include <gloriosus/iapprovalservice.h>
 
@@ -20,8 +22,8 @@ public:
     static constexpr std::chrono::seconds max_timeout{3600};
     using Timeout = std::function<std::chrono::seconds()>;
 
-    explicit Approvals(IEventSource &events, QString database_path = {}, Timeout timeout = {})
-        : events_{events}, path_{std::move(database_path)}, timeout_{std::move(timeout)} {}
+    explicit Approvals(IEventSource &events, QString database_path = {}, Timeout timeout = {}, CallLog log = {})
+        : events_{events}, path_{std::move(database_path)}, timeout_{std::move(timeout)}, log_{std::move(log)} {}
 
     struct Authorization {
         ApprovalDecision decision = ApprovalDecision::Deny;
@@ -61,6 +63,7 @@ private:
     IEventSource &events_;
     const QString path_;
     const Timeout timeout_;
+    const CallLog log_;
     std::map<QUuid, Request *> pending_;
     QHash<QUuid, QSet<QString>> private_grants_;
     const QString session_salt_ = QUuid::createUuid().toString(QUuid::WithoutBraces);

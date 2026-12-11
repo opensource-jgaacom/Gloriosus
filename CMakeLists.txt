@@ -8,7 +8,7 @@ if(NOT GLORIOSUS_DEFAULT_SEARCH_PROVIDER IN_LIST gloriosus_search_providers)
     message(FATAL_ERROR "Unsupported GLORIOSUS_DEFAULT_SEARCH_PROVIDER: ${GLORIOSUS_DEFAULT_SEARCH_PROVIDER}")
 endif()
 
-find_package(Qt6 6.8 REQUIRED COMPONENTS Quick QuickControls2 Network)
+find_package(Qt6 6.8 REQUIRED COMPONENTS Quick QuickControls2 Network Multimedia Concurrent)
 find_package(SQLite3 3.37 REQUIRED)
 qt_standard_project_setup(REQUIRES 6.8)
 
@@ -54,6 +54,7 @@ add_vendored_qcoro()
 
 add_subdirectory(src/api)
 add_subdirectory(src/backend)
+add_subdirectory(src/audio)
 add_subdirectory(src/app)
 
 include(CTest)

@@ -19,6 +19,7 @@ ApplicationWindow {
     required property McpModel mcpModel
     required property ProxyModel proxyModel
     required property SearchModel searchModel
+    property VoiceModel voiceModel
     required property string defaultInternalLevel
     required property string builtInToolsMarkdown
     property bool luauAvailable: false
@@ -333,6 +334,7 @@ ApplicationWindow {
                 enterToSend: general.enterToSend
                 objectName: "pane-chat"
                 chat: window.chatModel
+                voice: window.voiceModel
                 approvals: window.approvalModel
                 sidebarWidth: chatLayout.sidebarWidth
                 onSidebarWidthAdjusted: width => chatLayout.sidebarWidth = width
@@ -359,6 +361,7 @@ ApplicationWindow {
                 id: settingsPane
                 proxyModel: window.proxyModel
                 searchModel: window.searchModel
+                voice: window.voiceModel
                 approvals: window.approvalModel
                 factoryRootPrompt: window.factoryRootPrompt
                 builtInToolsMarkdown: window.builtInToolsMarkdown

@@ -136,6 +136,10 @@ MUST no cloud fallback for private transcription.
 MUST pin compatible dependencies; keep GGML internals private; avoid loading incompatible GGML versions into process.
 MUST support dictation and audio/video file transcription; dictation editable before submission.
 SHOULD use Qt Multimedia for capture/playback and bounded buffers.
+MUST initial chat dictation use a reusable, bounded, in-memory Qt Multimedia microphone recorder with device selection, pause, level and duration. Insert completed text into the editable draft.
+MUST Voice preferences default transcription on, offer small/medium/large-v3 multilingual Whisper models, select an input device, enable a shortlist of Whisper languages including Auto, and accept one known word or phrase per line as local recognition hints.
+MUST download model weights only on explicit action, report progress, support partial resumption where available, and verify pinned SHA-256 and size before installation and use. Never transmit recordings, hints or transcripts to the model host.
+DEFER the Transcript screen and audio/video file ingestion to the follow-up after chat dictation.
 MUST keep media adaptation separate from orchestration and transport.
 SHOULD use FFmpeg on demand for extraction, resampling, codec/container changes, low-resolution/low-FPS video, frame extraction and segmentation.
 MUST respect target model media constraints; preserve source/derived relationships and timestamps.
@@ -223,12 +227,12 @@ v 2. Provider configuration, model registry, manual overrides and optional disco
 v 3. Backend-local execution registry, common inference service, Generic OpenAI-compatible multi-model llama-server inference and statistics collection/persistence. Backend supports both JSON and SSE Chat Completions.
 v 4. In-memory streaming chat, reasoning display, cancellation.
 v 5. SQLite conversation history, temporary/private conversations.
-6. MCP, agent loop and approvals: common tool contracts/gateway and prompts; safe internal tools including restricted Luau; proxy support before expanded controlled network tools; agent loop and UI; MCP stdio and stateless Streamable HTTP last. Follow tools.ai and prompts.ai.
-7. Simple helper model assignments and structured inference.
-8. Local Whisper dictation and timestamped transcription.
-9. Anthropic Messages and OpenAI Responses adapters.
-10. Image/audio/attachment input and necessary media adaptation.
-11. Managed llama-server lifecycle.
+v 6. MCP, agent loop and approvals: common tool contracts/gateway and prompts; safe internal tools including restricted Luau; proxy support before expanded controlled network tools; agent loop and UI; MCP stdio and stateless Streamable HTTP last. Follow tools.ai and prompts.ai.
+7. Local Whisper dictation and timestamped transcription.
+
+Further: To be decided
+
+
 MUST security/privacy, validation and applicable tests accompany every milestone.
 SHOULD adapt sequence to concrete dependencies; no speculative implementation.
 MUST obey agents.md build and test-entry-point maintenance requirements.

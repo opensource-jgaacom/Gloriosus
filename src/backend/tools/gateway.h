@@ -1,7 +1,7 @@
 #pragma once
 
 #include "approvals.h"
-#include "../inference/session_log.h"
+#include "call_log.h"
 #include "../execution/execution_registry.h"
 
 #include <gloriosus/itoolprovider.h>
@@ -14,13 +14,15 @@ namespace gloriosus::tools {
 /** Backend-owned catalog and dispatch, on the registry's event-loop thread. */
 class Gateway final : public IToolService {
 public:
-    Gateway(execution::Registry &executions, Approvals &approvals, inference::SessionLog log = {})
+    Gateway(execution::Registry &executions, Approvals &approvals, CallLog log = {})
         : executions_{executions}, approvals_{approvals}, log_{std::move(log)} {}
 
     void addProvider(QString name_space, std::shared_ptr<IToolProvider> provider);
     void removeProvider(const QString &name_space);
     std::vector<ToolDescriptor> builtInTools() const;
     void forget(ExecutionId execution);
+    void logRejected(const ToolInvocation &invocation, ToolResult::Status status, const QString &detail,
+                     const ExecutionContext &context) const;
     void forgetConversation(ConversationId id) { approvals_.forgetConversation(id); }
     bool matches(ExecutionId execution, InferenceId inference, const std::vector<ToolDefinition> &definitions) const;
 
@@ -43,7 +45,7 @@ private:
 
     execution::Registry &executions_;
     Approvals &approvals_;
-    inference::SessionLog log_;
+    CallLog log_;
     QMap<QString, std::shared_ptr<IToolProvider>> providers_;
     std::map<QUuid, std::shared_ptr<Catalog>> catalogs_;
 };

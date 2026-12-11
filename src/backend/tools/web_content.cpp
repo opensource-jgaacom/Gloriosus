@@ -173,6 +173,7 @@ QCoro::Task<std::optional<DocumentResult>> reviewWebContent(QJsonObject content,
     std::optional<ConversationId> conversation, StoragePolicy storage, std::function<void()> abort,
     QString hidden_evidence)
 {
+    policy.restrictWith(context.input_policy);
     const auto scan_all = [&] {
         auto findings = scanWebContent(content);
         if (!hidden_evidence.isEmpty())
@@ -185,12 +186,18 @@ QCoro::Task<std::optional<DocumentResult>> reviewWebContent(QJsonObject content,
             co_return std::nullopt;
         const auto digest = binding(content, findings, invocation, context.id, hidden_evidence);
         QStringList descriptions;
-        for (const auto &finding : findings)
+        QStringList reason_categories;
+        for (const auto &finding : findings) {
+            if (!reason_categories.contains(finding.reason))
+                reason_categories.append(finding.reason);
             descriptions.append(QStringLiteral("%1 [%2, %3] %4\n%5").arg(inert(finding.field))
                 .arg(finding.start).arg(finding.length).arg(finding.reason, finding.excerpt));
+        }
         ToolApproval approval{.execution = context.id, .inference = invocation.inference, .call_id = invocation.call.callId,
-            .tool = std::move(tool), .conversation = conversation,
-            .content_review = ContentReview{digest, policy.providers.join(u'\n'), descriptions.join(QStringLiteral("\n\n"))}};
+            .tool = std::move(tool), .conversation = conversation, .persistent_chat = storage == StoragePolicy::Persistent,
+            .input_retention = policy.retention,
+            .content_review = ContentReview{digest, policy.providers.join(u'\n'), descriptions.join(QStringLiteral("\n\n")),
+                std::move(reason_categories)}};
         const auto decision = co_await approvals->requestContent(std::move(approval), context);
         if (context.cancellation.stop_requested() ||
             (context.deadline && std::chrono::steady_clock::now() >= *context.deadline) ||

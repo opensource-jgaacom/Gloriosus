@@ -20,6 +20,7 @@ Pane {
     property ApprovalModel approvals
     property ProxyModel proxyModel
     property SearchModel searchModel
+    property VoiceModel voice
     property string proxySearchInstance: ""
     property bool permissionsReset: false
     property string builtInToolsMarkdown
@@ -164,6 +165,7 @@ Pane {
         property string fileLevel: "off"
         property string filePath: "run.log"
         property bool truncateFile: true
+        property bool logToolDetails: false
         property string internalLevel: pane.defaultInternalLevel
     }
 
@@ -365,6 +367,7 @@ Pane {
                             }
 
                             Loader {
+                                objectName: "settingsPreferencesPage"
                                 width: card.availableWidth
                                 sourceComponent: pane.section === "data" ? dataPage
                                     : pane.section === "built-in" ? builtInPage
@@ -372,6 +375,7 @@ Pane {
                                     : pane.section === "logging" ? loggingPage
                                     : pane.section === "inference" ? inferencePage
                                     : pane.section === "notifications" ? notificationsPage
+                                    : pane.section === "voice" && pane.voice ? voicePage
                                     : pane.section === "appearance" ? appearancePage
                                     : pane.section === "general" ? generalPage : emptyPage
                             }
@@ -379,6 +383,15 @@ Pane {
                     }
                 }
             }
+        }
+    }
+
+    Component {
+        id: voicePage
+
+        VoicePane {
+            voice: pane.voice
+            uiScale: pane.uiScale
         }
     }
 
@@ -666,7 +679,7 @@ Pane {
             Label {
                 Layout.columnSpan: loggingGrid.columns
                 Layout.fillWidth: true
-                text: qsTr("Logging changes take effect after restart. The in-app log retains up to 1,000 messages for the current session.")
+                text: qsTr("Log level, file path, and truncation changes take effect after restart. The in-app log retains up to 1,000 messages for the current session.")
                 wrapMode: Text.Wrap
             }
 
@@ -736,6 +749,34 @@ Pane {
                     logging.internalLevel = level
                     logging.sync()
                 }
+            }
+
+            CheckBox {
+                id: toolDetailsCheck
+                objectName: "logToolDetails"
+                Layout.columnSpan: loggingGrid.columns
+                Layout.fillWidth: true
+                text: qsTr("Log tool calls, output, and approvals")
+                checked: logging.logToolDetails
+                contentItem: Label {
+                    text: toolDetailsCheck.text
+                    wrapMode: Text.Wrap
+                    verticalAlignment: Text.AlignVCenter
+                    leftPadding: toolDetailsCheck.mirrored ? 0 : toolDetailsCheck.indicator.width + toolDetailsCheck.spacing
+                    rightPadding: toolDetailsCheck.mirrored ? toolDetailsCheck.indicator.width + toolDetailsCheck.spacing : 0
+                }
+                onToggled: {
+                    logging.logToolDetails = checked
+                    logging.setValue("logToolDetails", checked)
+                    logging.sync()
+                }
+            }
+
+            Label {
+                Layout.columnSpan: loggingGrid.columns
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: qsTr("DANGER — Tool diagnostics can expose private text and secrets entered into tools. Enable Trace for the in-app or file log. Private and temporary chats also require the private file logging setting to write to disk. Turning this off leaves existing log entries in place.")
             }
 
             Button {

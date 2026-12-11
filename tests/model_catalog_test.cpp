@@ -2,6 +2,8 @@
 #include "models/model_service.h"
 #include "storage/database.h"
 
+#include <gloriosus/logging.h>
+
 #include <QCoreApplication>
 #include <QEventLoop>
 #include <QTemporaryDir>
@@ -12,6 +14,7 @@
 #include <algorithm>
 
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 
 namespace {
@@ -24,11 +27,13 @@ void expect(bool condition, const char *description)
         throw std::runtime_error{description};
 }
 
-QCoro::Task<void> check_discovery(QString path)
+QCoro::Task<void> check_discovery(QString path, const std::ostringstream &logs)
 {
     QTcpServer server;
     expect(server.listen(QHostAddress::LocalHost), "Cannot start model listing fixture.");
     QByteArray response;
+    QHash<QByteArray, QByteArray> properties;
+    QList<QByteArray> property_requests;
     bool correct_request = false;
     QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
         auto *socket = server.nextPendingConnection();
@@ -38,13 +43,25 @@ QCoro::Task<void> check_discovery(QString path)
                 request += socket->readAll();
                 if (!request.contains("\r\n\r\n"))
                     return;
-                correct_request = request.startsWith("GET /proxy/v1/models HTTP/1.1\r\n") &&
-                    request.toLower().contains("\r\nauthorization: bearer fixture-key\r\n");
-                if (response.isEmpty())
+                const auto target = request.split(' ').value(1);
+                const auto authorized = request.toLower().contains("\r\nauthorization: bearer fixture-key\r\n");
+                QByteArray body = response;
+                QByteArray status = "200 OK";
+                if (target == "/proxy/v1/models")
+                    correct_request = authorized;
+                else {
+                    property_requests.append(target);
+                    body = authorized ? properties.value(target) : QByteArray{};
+                    if (body.isEmpty()) {
+                        status = "404 Not Found";
+                        body = "{}";
+                    }
+                }
+                if (body.isEmpty())
                     return;
-                socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-                              "Connection: close\r\nContent-Length: " + QByteArray::number(response.size()) +
-                              "\r\n\r\n" + response);
+                socket->write("HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\n"
+                              "Connection: close\r\nContent-Length: " + QByteArray::number(body.size()) +
+                              "\r\n\r\n" + body);
                 socket->disconnectFromHost();
             });
     });
@@ -167,11 +184,116 @@ QCoro::Task<void> check_discovery(QString path)
     expect_group("rvn-q4", "RVN");
     expect_group("meta-llama/Meta-Llama-3.1-8B", "Llama3");
 
+    using Feature = OperationDescriptor::Feature;
+    const auto tool_support = [](const ModelDescriptor &model) {
+        if (!model.operations.empty()) {
+            const auto &features = model.operations.front().features;
+            const auto tool = std::ranges::find(features, Feature::ToolCalling, &OperationDescriptor::FeatureSupport::feature);
+            if (tool != features.end())
+                return tool->support;
+        }
+        return Support::Unknown;
+    };
+
+    response = R"json({"data":[
+        {"id":"loaded/variant+A% &","owned_by":"llamacpp","context_length":131072,
+         "meta":{"n_ctx":8192},"status":{"value":"loaded"}},
+        {"id":"text-only","owned_by":"llamacpp","status":{"value":"loaded"}},
+        {"id":"wrong-alias","owned_by":"llamacpp","meta":{"n_ctx":1024},"status":{"value":"loaded"}},
+        {"id":"sleeping","owned_by":"llamacpp","context_length":131072,"status":{"value":"unloaded"}},
+        {"id":"generic-tools","supported_parameters":["tools","structured_outputs"]},
+        {"id":"generic-disabled","supported_parameters":["tools"],"capabilities":{"tool_calling":false}}
+    ]})json";
+    const auto router_target = QByteArray("/proxy/props?model=loaded%2Fvariant%2BA%25%20%26&autoload=false");
+    properties.insert(router_target, R"json({
+        "model_alias":"loaded/variant+A% &","default_generation_settings":{"n_ctx":4096,
+            "params":{"temperature":0.25,"top_p":0.9}},
+        "endpoint_props":false,"chat_template":"unlogged-template-canary","chat_template_caps":{"supports_tools":true,"supports_tool_calls":true},
+        "modalities":{"vision":true}
+    })json");
+    properties.insert("/proxy/props?model=text-only&autoload=false", R"json({
+        "model_alias":"text-only","n_ctx":2048,
+        "chat_template_caps":{"supports_tools":true,"supports_tool_calls":false}
+    })json");
+    properties.insert("/proxy/props?model=wrong-alias&autoload=false", R"json({
+        "model_alias":"text-only","n_ctx":7777,
+        "chat_template_caps":{"supports_tools":true,"supports_tool_calls":true}
+    })json");
+    const auto router = co_await service->previewModels(draft, credential);
+    expect(router.size() == 6 && property_requests.size() == 3 && property_requests.front() == router_target,
+        "Refresh ignored native alias encoding or queried props for an unloaded or non-llama model.");
+    expect(router[0].contextTokens == 4096 && router[0].defaults.temperature == 0.25
+        && router[0].defaults.top_p == 0.9 && tool_support(router[0]) == Support::Supported
+        && router[0].metadata.contains("chat_template_sha256")
+        && router[0].operations.front().combinations.front().optionalInput == std::vector{Modality::Image},
+        "The loaded llama.cpp model lost its slot context, defaults, or capabilities.");
+    expect(router[1].contextTokens == 2048 && tool_support(router[1]) == Support::Unsupported
+        && router[2].contextTokens == 1024 && tool_support(router[2]) == Support::Unknown
+        && !router[3].contextTokens && router[3].training_context_tokens == 131072
+        && tool_support(router[3]) == Support::Unknown
+        && tool_support(router[4]) == Support::Supported && tool_support(router[5]) == Support::Unsupported,
+        "Optional properties overrode the wrong model, training context became a deployment limit, or explicit capabilities were lost.");
+
+    co_await service->refreshModels(id);
+    const auto loaded_id = ModelId{id, router[0].id.model};
+    records = co_await service->modelRecords(id);
+    const auto loaded = std::ranges::find_if(records, [&](const ModelRecord &record) {
+        return record.config.id == loaded_id;
+    });
+    expect(loaded != records.end() && loaded->discovered && loaded->discovered->contextTokens == 4096,
+        "Refresh did not save model-specific properties.");
+    const auto unloaded = std::ranges::find_if(records, [](const ModelRecord &record) {
+        return record.config.id.model == QStringLiteral("sleeping");
+    });
+    expect(unloaded != records.end() && unloaded->discovered && unloaded->discovered->training_context_tokens == 131072
+        && !unloaded->effective.contextTokens && tool_support(unloaded->effective) == Support::Unknown,
+        "Refresh did not preserve the training context separately from runtime metadata.");
+    auto loaded_config = loaded->config;
+    loaded_config.overrides.context_budget = 3072;
+    loaded_config.overrides.generation_features =
+        std::vector<OperationDescriptor::FeatureSupport>{{Feature::ToolCalling, Support::Unsupported}};
+    co_await service->configureModel(loaded_config);
+    co_await service->refreshModels(id);
+    records = co_await service->modelRecords(id);
+    const auto updated = std::ranges::find_if(records, [&](const ModelRecord &record) {
+        return record.config.id == loaded_id;
+    });
+    expect(updated != records.end() && updated->discovered && tool_support(*updated->discovered) == Support::Supported
+        && updated->effective.context_budget == 3072 && tool_support(updated->effective) == Support::Unsupported,
+        "Refresh replaced the model's explicit context budget or tool capability override.");
+
+    response = R"json({"data":[{"id":"single","owned_by":"llamacpp","meta":{"n_ctx":4096}}]})json";
+    properties.insert("/proxy/props", R"json({"model_alias":"single","default_generation_settings":{"n_ctx":8192}})json");
+    const auto single = co_await service->previewModels(draft, credential);
+    expect(single.size() == 1 && single[0].contextTokens == 8192 && property_requests.back() == "/proxy/props",
+        "Single-model llama.cpp discovery did not use unqualified model properties.");
+    properties.remove("/proxy/props");
+    const auto fallback = co_await service->previewModels(draft, credential);
+    expect(fallback.size() == 1 && fallback[0].contextTokens == 4096,
+        "An unavailable optional endpoint prevented listing metadata from being used.");
+
+    const auto diagnostics = QByteArray::fromStdString(logs.str());
+    expect(diagnostics.contains("querying GET /props for loaded/variant+A% &") &&
+           diagnostics.contains("applied GET /props for loaded/variant+A% &, reported endpoint_props=false") &&
+           diagnostics.contains("skipped GET /props for sleeping (load state=unloaded)") &&
+           diagnostics.contains("ignored /props for wrong-alias") &&
+           diagnostics.contains("GET /props unavailable for single, HTTP 404") &&
+           diagnostics.contains("Saved refreshed model catalog"),
+           "Discovery logs did not explain how model properties were handled.");
+    expect(diagnostics.contains("Model discovery capabilities for provider ") &&
+           diagnostics.contains(R"("tool_calling":"supported")") &&
+           diagnostics.contains(R"("tool_calling":"unsupported")") &&
+           diagnostics.contains(R"("tool_calling":"unknown")") &&
+           diagnostics.contains(R"("context_tokens":4096)") &&
+           diagnostics.contains(R"("training_context_tokens":131072)") &&
+           !diagnostics.contains("fixture-key") && !diagnostics.contains("unlogged-template-canary"),
+           "Discovery capability logs omitted relevant states or leaked credentials or a template.");
+
     co_await service->removeProvider(id);
     expect((co_await service->modelRecords(id)).empty(), "Provider deletion left active catalog records.");
 }
 
-QCoro::Task<int> check_catalog(QString path)
+QCoro::Task<int> check_catalog(QString path, const std::ostringstream &logs)
 {
     try {
         expect(co_await storage::initialize_database(path), "Cannot initialize model catalog database.");
@@ -270,7 +392,7 @@ QCoro::Task<int> check_catalog(QString path)
                !view.modelEnabled(provider_id, model.id.model) &&
                view.modelEnabled(provider_id, QStringLiteral("Qwen/Example")) && view.error().isEmpty(),
                "Switching availability did not update only the targeted model row.");
-        co_await check_discovery(path);
+        co_await check_discovery(path, logs);
         co_return 0;
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
@@ -286,5 +408,8 @@ int main(int argc, char **argv)
     const QTemporaryDir directory;
     if (!directory.isValid())
         return 1;
-    return QCoro::waitFor(check_catalog(directory.filePath(QStringLiteral("catalog.sqlite3"))));
+    static std::ostringstream logs;
+    logfault::LogManager::Instance().AddHandler(
+        std::make_unique<logfault::StreamHandler>(logs, logfault::LogLevel::TRACE));
+    return QCoro::waitFor(check_catalog(directory.filePath(QStringLiteral("catalog.sqlite3")), logs));
 }

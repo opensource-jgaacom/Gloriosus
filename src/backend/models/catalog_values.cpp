@@ -138,6 +138,7 @@ void fields(T &value, F field)
     field("load_state", value.loadState);
     field("operations", value.operations);
     field("context_tokens", value.contextTokens);
+    field("training_context_tokens", value.training_context_tokens);
     field("max_input_tokens", value.max_input_tokens);
     field("max_output_tokens", value.max_output_tokens);
     field("defaults", value.defaults);
@@ -324,7 +325,8 @@ void validate_descriptor(const ModelDescriptor &descriptor)
 {
     require(valid_text(descriptor.name, 1024) && valid_text(descriptor.group, 256) &&
             valid_text(descriptor.description, 4096), "Invalid discovered model metadata.");
-    for (const auto limit : {descriptor.contextTokens, descriptor.max_input_tokens, descriptor.max_output_tokens})
+    for (const auto limit : {descriptor.contextTokens, descriptor.max_input_tokens, descriptor.max_output_tokens,
+                             descriptor.training_context_tokens})
         require(!limit || *limit > 0, "Invalid discovered token limit.");
     validate_defaults(descriptor.defaults);
 }

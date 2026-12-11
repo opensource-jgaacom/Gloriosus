@@ -9,6 +9,7 @@ Pane {
 
     required property ChatModel chat
     property ApprovalModel approvals
+    property VoiceModel voice
     readonly property var approvalChatKeys: approvals ? approvals.requests.map(request => request.chat) : []
     required property real uiScale
     property real sidebarWidth: 250
@@ -18,10 +19,14 @@ Pane {
     property string lastPresentedApproval: ""
 
     onApprovalChatKeysChanged: Qt.callLater(presentCurrentApproval)
-    onVisibleChanged: Qt.callLater(presentCurrentApproval)
+    onVisibleChanged: {
+        if (!visible)
+            microphoneDialog.close()
+        Qt.callLater(presentCurrentApproval)
+    }
 
     function presentCurrentApproval(): void {
-        if (!visible || !approvals || approvalDialog.visible || settingsDialog.visible)
+        if (!visible || !approvals || approvalDialog.visible || settingsDialog.visible || microphoneDialog.visible)
             return
         const request = approvals.requests.find(entry => entry.chat === chat.currentChat)
         if (!request || request.id === lastPresentedApproval)
@@ -58,7 +63,10 @@ Pane {
 
     Connections {
         target: pane.chat
-        function onCurrentChatChanged(): void { Qt.callLater(pane.presentCurrentApproval) }
+        function onCurrentChatChanged(): void {
+            microphoneDialog.close()
+            Qt.callLater(pane.presentCurrentApproval)
+        }
         function onChatSettingsChanged() { pane.openPendingSettings() }
     }
 
@@ -509,6 +517,27 @@ Pane {
                     }
 
                     Button {
+                        id: microphone
+                        objectName: "chatMicrophone"
+                        Layout.alignment: Qt.AlignBottom
+                        visible: pane.voice?.enabled ?? false
+                        enabled: pane.voice?.available ?? false
+                        display: AbstractButton.IconOnly
+                        icon.source: "icons/voice.svg"
+                        icon.width: 20 * pane.uiScale
+                        icon.height: 20 * pane.uiScale
+                        icon.color: palette.buttonText
+                        Accessible.name: text
+                        text: qsTr("Microphone input")
+                        RoundedToolTip {
+                            uiScale: pane.uiScale
+                            visible: microphone.hovered || microphone.visualFocus
+                            text: microphone.text
+                        }
+                        onClicked: microphoneDialog.start()
+                    }
+
+                    Button {
                         id: submit
                         objectName: "chatSendStop"
                         Layout.alignment: Qt.AlignBottom
@@ -539,6 +568,20 @@ Pane {
                     }
                 }
             }
+        }
+    }
+
+    MicrophoneDialog {
+        id: microphoneDialog
+        objectName: "chatMicrophoneDialog"
+        voice: pane.voice
+        uiScale: pane.uiScale
+        onClosed: Qt.callLater(pane.presentCurrentApproval)
+        onTranscriptReady: text => {
+            const draft = pane.chat.draft
+            pane.chat.draft = draft + (draft.length > 0 && !/\s$/.test(draft) ? " " : "") + text
+            prompt.forceActiveFocus()
+            prompt.cursorPosition = prompt.length
         }
     }
 

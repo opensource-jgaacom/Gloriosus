@@ -3,6 +3,7 @@ set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 build_dir="${1:-build/tests}"
+# CMake validates that all required dependency submodules and Qt modules are available.
 
 cmake -S . -B "$build_dir" -DBUILD_TESTING=ON
 cmake --build "$build_dir" --parallel

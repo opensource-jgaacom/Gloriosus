@@ -13,10 +13,10 @@ The Qt desktop skeleton includes six panes for features currently in development
 
 ## Build and run
 
-Use CMake 3.24+, a C++20 compiler, Ninja, SQLite 3.37+ development files, and Qt 6.8+ with Qt Network, Qt Quick, Quick Controls (Fusion), Quick Layouts, the QtCore QML module, and the SVG image format plugin.
+Use CMake 3.24+, a C++20 compiler, Ninja, SQLite 3.37+ development files, and Qt 6.8+ with Qt Network, Qt Concurrent, Qt Multimedia, Qt Quick, Quick Controls (Fusion), Quick Layouts, the QtCore QML module, and the SVG image format plugin.
 
 ```sh
-git submodule update --init externals/logfault externals/qcoro
+git submodule update --init externals/logfault externals/qcoro externals/luau externals/whisper.cpp externals/ggml
 cmake -S . -B build -G Ninja
 cmake --build build
 ./build/bin/gloriosus
@@ -28,12 +28,16 @@ For Native Light and Dark on KDE, install the KF6 ColorScheme development packag
 
 ## Flatpak
 
-Install Flatpak Builder and the KDE 6.10 SDK and Platform. Initialize the same logfault and QCoro submodules before building.
+Install Flatpak Builder and the KDE 6.10 SDK and Platform. Initialize the same submodules before building.
 
 ```sh
 flatpak-builder --user --install /tmp/gloriosus-flatpak-build eu.lastviking.Gloriosus.yml
 flatpak run eu.lastviking.Gloriosus
 ```
+
+## Voice dictation
+
+In Settings → Voice, choose your microphone, Whisper model, and languages. Download the model there or from the microphone dialog on first use. A cancelled or interrupted model download can resume when the server supports HTTP ranges. The microphone button in a chat records up to five minutes at a time and inserts the transcription into your editable draft. Whisper runs locally.
 
 ## Profiles and logging
 

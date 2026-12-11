@@ -280,6 +280,8 @@ QVariantMap ModelCatalog::modelSettings(int row) const
         {QStringLiteral("enabled"), model.enabled},
         {QStringLiteral("context"), number(overrides.context_tokens)},
         {QStringLiteral("inheritedContext"), number(inherited.contextTokens)},
+        {QStringLiteral("trainingContext"), number(inherited.training_context_tokens)},
+        {QStringLiteral("discoveredUnloaded"), inherited.loadState == ModelDescriptor::LoadState::Unloaded},
         {QStringLiteral("budget"), number(overrides.context_budget)},
         {QStringLiteral("inputLimit"), number(overrides.max_input_tokens)},
         {QStringLiteral("inheritedInputLimit"), number(inherited.max_input_tokens)},

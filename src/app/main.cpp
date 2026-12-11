@@ -1,5 +1,6 @@
 #include "proxymodel.h"
 #include "searchmodel.h"
+#include "voicemodel.h"
 #include "tools/search_sources.h"
 #include "approvalmodel.h"
 #include "chatmodel.h"
@@ -291,20 +292,26 @@ int main(int argc, char **argv)
         .file_handler = file_handler,
         .private_file = [&settings] { return settings.value("inference/logPrivateDataToFile", false).toBool(); }
     };
+    const gloriosus::tools::CallLog tool_log{
+        .viewer = session_handler.get(),
+        .file = file_handler,
+        .enabled = [&settings] { return settings.value("logging/logToolDetails", false).toBool(); },
+        .private_file = session_log.private_file
+    };
     gloriosus::tools::Approvals approvals{events, database_path, [&settings] {
         using gloriosus::tools::Approvals;
         bool valid = false;
         const auto seconds = settings.value("notifications/toolApprovalTimeoutSeconds",
             qlonglong(Approvals::default_timeout.count())).toLongLong(&valid);
         return valid ? std::chrono::seconds{seconds} : Approvals::default_timeout;
-    }};
+    }, tool_log};
     const auto web_enabled = [&settings] { return settings.value("tools/webEnabled", false).toBool(); };
     gloriosus::tools::ProxySettings proxy_settings{QDir(config).filePath("network-proxy.ini")};
     gloriosus::ProxyModel proxy_model{proxy_settings};
     gloriosus::tools::SearchSources search_sources{QDir(config).filePath("web-search.ini"),
         QDir(config).filePath("web-search-credentials.ini")};
     gloriosus::SearchModel search_model{search_sources, proxy_settings};
-    gloriosus::tools::Gateway tools{executions, approvals, session_log};
+    gloriosus::tools::Gateway tools{executions, approvals, tool_log};
     tools.addProvider(QStringLiteral("native.math"), gloriosus::tools::calculator());
     tools.addProvider(QStringLiteral("native.time"), gloriosus::tools::timeTools(executions));
     tools.addProvider(QStringLiteral("native.web"), gloriosus::tools::searchWeb(search_sources, proxy_settings, approvals, executions, web_enabled, database_path));
@@ -362,6 +369,7 @@ int main(int argc, char **argv)
     gloriosus::McpModel mcp_model{*mcp, events};
     gloriosus::ModelCatalog model_catalog{*model_service, events};
 
+    gloriosus::VoiceModel voice_model{settings, QDir(data).filePath("whisper")};
     QQmlApplicationEngine engine;
     engine.setInitialProperties({
         {"factoryRootPrompt", gloriosus::factory_root_prompt},
@@ -372,6 +380,7 @@ int main(int argc, char **argv)
         {"mcpModel", QVariant::fromValue(&mcp_model)},
         {"proxyModel", QVariant::fromValue(&proxy_model)},
         {"searchModel", QVariant::fromValue(&search_model)},
+        {"voiceModel", QVariant::fromValue(&voice_model)},
         {"chatModel", QVariant::fromValue(&chat_model)},
         {"approvalModel", QVariant::fromValue(&approval_model)},
         {"builtInToolsMarkdown", builtInToolsMarkdown(tools)},
@@ -384,6 +393,7 @@ int main(int argc, char **argv)
     if (loaded)
         LFLOG_DEBUG << "Application window loaded";
     const auto exit_code = loaded ? app.exec() : fail("Cannot load the application window.");
+    QCoro::waitFor(voice_model.shutdown());
     QCoro::waitFor(search_model.shutdown());
     QCoro::waitFor(proxy_model.shutdown());
     QCoro::waitFor(mcp_model.shutdown());
