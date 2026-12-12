@@ -151,6 +151,7 @@ DEFER general native plugin infrastructure.
 MUST the backend conversation service own transcript edits and one active turn per chat; different chats can stream independently.
 MUST submit return an accepted execution ID and register a chat execution using the conversation storage policy for the chosen model through the backend execution registry. Use the authorized tool gateway for models with supported tool calling on configured private inference servers.
 MUST chats use only enabled configured private providers. Storage policy does not grant external transfer.
+MUST every chat reference a valid assistant; bootstrap default before frontend readiness; follow assistants.ai.
 MUST ordinary chats persist settings and history via the profile SQLite storage worker. Restore the conversation index on startup and load transcripts on demand.
 MUST private (MemoryOnly) and Temporary chats and their metadata stay in RAM and expire with the backend session. Their storage mode is fixed on creation. The separate private diagnostic file opt-in still applies.
 MUST checkpoint the user prompt before persistent inference and save terminal outcome, answer and readable reasoning together. Recover a pending turn from a prior session as interrupted without rerunning inference.
@@ -163,6 +164,12 @@ MAY write the same diagnostic data to the configured log file only with a separa
 MUST accumulate readable reasoning separately from the answer. Preserve partial output and terminal status on failure or cancellation.
 MUST build subsequent history from completed turns with complete correlated tool exchanges. Retain compatible provider continuation only within the active execution as required by tools.ai. Never replay readable reasoning across turns, partial replies or incomplete calls after restart.
 MUST bound session chat state, batch transcript updates, and cancel and join active chat work on application shutdown.
+
+[assistants]
+MUST follow assistants.ai for assistant/personality service, persistence, startup default, mandatory chat association, bounded non-chat invocation, prompt composition and desktop UI.
+MUST separate reusable definitions, conversation history and execution snapshots; live references affect subsequent turns only.
+MUST use namespace gloriosus::assistant for assistant-specific shared types and interfaces; preserve existing common runtime and policy.
+MUST personality and assistant configuration never confer authority.
 
 [agent_runtime]
 MUST separate conversation (history) from execution (finite task, independent lifetime).
@@ -228,7 +235,8 @@ v 3. Backend-local execution registry, common inference service, Generic OpenAI-
 v 4. In-memory streaming chat, reasoning display, cancellation.
 v 5. SQLite conversation history, temporary/private conversations.
 v 6. MCP, agent loop and approvals: common tool contracts/gateway and prompts; safe internal tools including restricted Luau; proxy support before expanded controlled network tools; agent loop and UI; MCP stdio and stateless Streamable HTTP last. Follow tools.ai and prompts.ai.
-7. Local Whisper dictation and timestamped transcription.
+7. Assistants and personalities; mandatory chat association and bounded helper invocation (assistants.ai).
+8. Local Whisper dictation and timestamped transcription.
 
 Further: To be decided
 
@@ -240,7 +248,7 @@ MUST obey agents.md build and test-entry-point maintenance requirements.
 [source_layout]
 MUST keep the desktop application, QML, and its CMake target in src/app.
 MUST place shared headers in include/gloriosus and implementation headers beside their sources.
-MUST namespace gloriosus; one interface per header; scope interface-specific enums locally; common enums in gloriosus.h.
+MUST namespace gloriosus (assistant-specific contracts in gloriosus::assistant); one interface per header; scope interface-specific enums locally; common enums in gloriosus.h.
 MUST document public contracts with Doxygen comments.
 SHOULD introduce libraries incrementally in separate src subdirectories with module-local CMake targets.
 SHOULD backend subcomponents as needed: conversation, agent, inference, media, security, storage, tools.

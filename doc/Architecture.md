@@ -21,6 +21,9 @@ graph TD
     end
     subgraph Backend
         CHAT[Conversation service] --> AGENT[Agent runtime]
+        CHAT --> ASST[Assistant service]
+        ASST --> STORE
+        AGENT --> ASST
         AGENT --> CTX[Context builder]
         AGENT --> INF[Inference service]
         AGENT --> TOOL[Tool service]
@@ -36,6 +39,7 @@ graph TD
     VM --> SVC
     EVT --> VM
     SVC --> CHAT
+    SVC --> ASST
     SVC --> REG
     SVC --> MEDIA
     CHAT --> EVT
@@ -164,7 +168,7 @@ Protocols are native C++ implementations. Provider types supply defaults and des
 
 Capabilities, deployment constraints and preferences are distinct. The effective model descriptor advertises supported, unsupported or unknown features and options, with accepted ranges and values. The chat toolbar shows only supported controls; advanced model settings can override incomplete metadata and supply arbitrary provider-specific arguments. Common inference options are typed C++ values with optional fields, not wire JSON. Validated extensions accommodate unknown arguments, but may not replace protected identity, messages, tools, credentials, destination or streaming semantics.
 
-Defaults resolve from provider/model defaults through instance preferences, user model preferences, task, conversation and individual request. Constraints and security policy are independent of preference precedence. Context window, input/output limits and the user's context budget are distinct. Optional token counting can be added when needed; estimates must account for tool definitions, instructions, continuation, media and reserved output.
+Defaults resolve from provider/model defaults through instance preferences, user model preferences, assistant preferences, conversation and individual request; task constraints remain independent. Constraints and security policy are independent of preference precedence. Context window, input/output limits and the user's context budget are distinct. Optional token counting can be added when needed; estimates must account for tool definitions, instructions, continuation, media and reserved output.
 
 ```mermaid
 graph TD
@@ -317,9 +321,17 @@ The active model can use the complete authorized exchange within its resource li
 
 The **Tools** page lists saved MCP servers by name and shows each server's transport, configuration, and discovered tool switches. A saved catalog is display-only until refreshed in the current app session. Gateway dispatch revalidates the live tool definition and requires approval. Stdio uses a fresh Bubblewrap-isolated Linux process and checks the live catalog in the same process that executes the approved call. The network client uses the [MCP 2026-07-28 stateless Streamable HTTP binding](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http), including request-scoped SSE responses. Network credentials are scoped to one saved HTTPS endpoint.
 
+### Assistants and personalities
+
+Every chat references an assistant, including private and temporary chats. The backend ensures a default assistant exists after profile migration and before frontend readiness. Assistants are reusable definitions, independent of chat history and execution state. A definition contains role instructions, optional model and inference preferences, and a reference to a reusable personality. Packaged personalities are read-only resources; custom personalities are profile-owned. Neutral adds no instructions. The default is an ordinary editable assistant, not a distinct runtime.
+
+The assistant service owns configuration, reference integrity and events. Chats use live references for future turns; each execution snapshots the resolved definition and personality. A bounded helper invocation can use the same service and runtime without creating a chat. Existing authorization, cancellation, storage and accounting rules remain authoritative. Assistant instructions and personalities cannot grant permissions.
+
+The desktop has an Assistants navigation destination with Assistants and Personalities tabs, using the existing MCP Servers list-detail layout. The chat header and properties expose assistant selection independently of model selection. See [assistants.ai](../specs/assistants.ai) for mandatory lifecycle, persistence, prompt composition, UI and acceptance requirements.
+
 ### User-owned root prompt
 
-The [prompt specification](../specs/prompts.ai) defines inheritance and single-pass expansion. The profile and chat settings support inherit, extend and replace, including an explicitly empty root. The profile inherits from the factory template and a chat inherits from its profile. Existing stored chat templates migrate to Replace, including empty templates because they previously suppressed the root message. The factory default is:
+The [prompt specification](../specs/prompts.ai) defines inheritance and single-pass expansion. The profile and chat settings support inherit, extend and replace, including an explicitly empty root. The profile inherits from the factory template, the assistant inherits from the profile, and the chat inherits from the assistant including its personality. Chat Replace suppresses the entire inherited root. Existing stored chat templates migrate to Replace, including empty templates because they previously suppressed the root message. The factory default is:
 
 ```text
 You are a helpful AI assistant.
@@ -417,7 +429,7 @@ Respect current source/build conventions during migration. The existing `agents.
 | 4 | In-memory session chat with streaming, separate reasoning and cancellation |
 | 5 | SQLite history and temporary/private conversations |
 | 6 | MCP, agent loop and approvals: common tool gateway and prompt contracts; safe native tools; proxy support before expanded controlled network tools; agent loop and UI; MCP stdio and stateless Streamable HTTP clients last |
-| 7 | Simple helper model assignments and structured inference |
+| 7 | Assistants and personalities, mandatory chat association, bounded helper invocation; structured inference contracts follow |
 | 8 | Local Whisper dictation and timestamped transcription |
 | 9 | Anthropic Messages and OpenAI Responses adapters |
 | 10 | Image, audio and attachment inputs; media adaptation where needed |
