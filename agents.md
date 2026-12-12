@@ -29,6 +29,8 @@ If `.agents-local.md` exists in the repository root, read it and follow its inst
 - Read `specs/network-proxy.ai` for proxy settings, controlled HTTP routing and related tests. Implement this before expanding web tools.
 - Read `specs/web-search.ai` for web search/fetch providers, source discovery, inbound content authorization and document-result interface; do not load for unrelated tasks.
 
+- Read `specs/chat-input.ai` when implementing or reviewing the chat composer, context meter, answer actions, usage popup or Notes.
+
 ## State
 
 - New project. No backwards compatibility.
