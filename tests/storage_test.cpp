@@ -58,7 +58,7 @@ int main(int argc, char **argv)
         return 1;
     const auto path = directory.filePath("test.sqlite3");
     using gloriosus::storage::initialize_database;
-    constexpr int latest_version = 10;
+    constexpr int latest_version = 12;
 
     auto first = initialize_database(path);
     auto second = initialize_database(path);
@@ -113,19 +113,20 @@ int main(int argc, char **argv)
         std::cerr << "Migration did not roll back and retry cleanly\n";
         return 1;
     }
-    if (!run_sql(retry_path, "DROP TABLE web_search_statistics; DROP TABLE conversation_reply_parts; DROP TABLE conversation_turns; DROP TABLE conversations; DROP TABLE inference_statistics; DROP TABLE model_discovery; DROP TABLE mcp_credentials; DROP TABLE mcp_servers; DROP TABLE tool_grants; DELETE FROM config WHERE key IN ('tool_grant_epoch', 'tool_grant_salt'); UPDATE config SET value=2 WHERE key='schema_version'") ||
+    if (!run_sql(retry_path, "DROP TABLE assistants; DROP TABLE personalities; DELETE FROM config WHERE key='default_assistant_id'; DROP TABLE web_search_statistics; DROP TABLE conversation_reply_parts; DROP TABLE conversation_turns; DROP TABLE conversations; DROP TABLE inference_statistics; DROP TABLE model_discovery; DROP TABLE mcp_credentials; DROP TABLE mcp_servers; DROP TABLE tool_grants; DELETE FROM config WHERE key IN ('tool_grant_epoch', 'tool_grant_salt'); UPDATE config SET value=2 WHERE key='schema_version'") ||
         !QCoro::waitFor(initialize_database(retry_path)) || !has_version(retry_path, latest_version) ||
         !run_sql(retry_path, "SELECT descriptor FROM model_discovery")) {
         std::cerr << "Version 2 did not upgrade to the discovery schema\n";
         return 1;
     }
-    if (!run_sql(retry_path, "DROP TABLE web_search_statistics; DROP TABLE conversation_reply_parts; DROP TABLE conversation_turns; DROP TABLE conversations; DROP TABLE inference_statistics; DROP TABLE mcp_credentials; DROP TABLE mcp_servers; DROP TABLE tool_grants; DELETE FROM config WHERE key IN ('tool_grant_epoch', 'tool_grant_salt'); UPDATE config SET value=3 WHERE key='schema_version'") ||
+    if (!run_sql(retry_path, "DROP TABLE assistants; DROP TABLE personalities; DELETE FROM config WHERE key='default_assistant_id'; DROP TABLE web_search_statistics; DROP TABLE conversation_reply_parts; DROP TABLE conversation_turns; DROP TABLE conversations; DROP TABLE inference_statistics; DROP TABLE mcp_credentials; DROP TABLE mcp_servers; DROP TABLE tool_grants; DELETE FROM config WHERE key IN ('tool_grant_epoch', 'tool_grant_salt'); UPDATE config SET value=3 WHERE key='schema_version'") ||
         !QCoro::waitFor(initialize_database(retry_path)) || !has_version(retry_path, latest_version) ||
         !run_sql(retry_path, "SELECT outcome, cost_amount FROM inference_statistics")) {
         std::cerr << "Version 3 did not upgrade to the inference statistics schema\n";
         return 1;
     }
     if (!run_sql(retry_path, R"sql(
+        DROP TABLE assistants; DROP TABLE personalities; DELETE FROM config WHERE key='default_assistant_id';
         DROP TABLE web_search_statistics; DROP TABLE conversation_reply_parts; DROP TABLE conversation_turns; DROP TABLE conversations;
         DROP TABLE mcp_credentials; DROP TABLE mcp_servers; DROP TABLE tool_grants; DELETE FROM config WHERE key IN ('tool_grant_epoch', 'tool_grant_salt');
         UPDATE config SET value=4 WHERE key='schema_version'
@@ -135,6 +136,14 @@ int main(int argc, char **argv)
         return 1;
     }
     if (!run_sql(retry_path, R"sql(
+        DROP TRIGGER validate_chat_assistant_insert;
+        DROP TRIGGER validate_chat_assistant_update;
+        DROP TRIGGER protect_chat_assistant;
+        DROP INDEX conversation_assistant;
+        ALTER TABLE conversations DROP COLUMN last_model_id;
+        ALTER TABLE conversations DROP COLUMN last_provider_id;
+        ALTER TABLE conversations DROP COLUMN assistant_id;
+        DROP TABLE assistants; DROP TABLE personalities; DELETE FROM config WHERE key='default_assistant_id';
         ALTER TABLE conversations DROP COLUMN prompt_mode;
         ALTER TABLE conversation_turns DROP COLUMN tool_rounds;
         INSERT INTO conversations (id, title, updated_at, defaults, root_prompt)
@@ -145,9 +154,32 @@ int main(int argc, char **argv)
         !run_sql(retry_path, R"sql(
             CREATE TEMP TABLE check_prompts (count INTEGER CHECK(count = 2));
             INSERT INTO check_prompts SELECT count(*) FROM conversations WHERE prompt_mode=2
+                AND assistant_id=(SELECT value FROM config WHERE key='default_assistant_id')
                 AND ((id='custom' AND root_prompt='My prompt') OR (id='empty' AND root_prompt=''))
         )sql")) {
         std::cerr << "Version 5 did not preserve custom and empty prompts as replacements\n";
+        return 1;
+    }
+    if (!run_sql(retry_path, R"sql(
+        ALTER TABLE conversations DROP COLUMN last_model_id;
+        ALTER TABLE conversations DROP COLUMN last_provider_id;
+        UPDATE config SET value=11 WHERE key='schema_version';
+        UPDATE conversations SET provider_id='explicit-provider', model_id='explicit-model' WHERE id='custom';
+        INSERT INTO conversation_turns (conversation_id, position, execution_id, prompt_id, prompt, reply_id, outcome)
+            VALUES ('custom', 0, 'old', 'prompt-0', 'old prompt', 'reply-0', 0),
+                   ('custom', 1, 'recent', 'prompt-1', 'new prompt', 'reply-1', 0);
+        INSERT INTO inference_statistics (id, execution_id, conversation_id, provider_id, model_id, started_at, outcome)
+            VALUES ('stat-0', 'old', 'custom', 'old-provider', 'old-model', 100, 0),
+                   ('stat-1', 'recent', 'custom', 'used-provider', 'used-model', 200, 0);
+    )sql") || !QCoro::waitFor(initialize_database(retry_path)) || !has_version(retry_path, latest_version) ||
+        !run_sql(retry_path, R"sql(
+            CREATE TEMP TABLE check_models (count INTEGER CHECK(count = 2));
+            INSERT INTO check_models SELECT count(*) FROM conversations
+            WHERE (id='custom' AND provider_id='explicit-provider' AND model_id='explicit-model'
+                AND last_provider_id='used-provider' AND last_model_id='used-model')
+                OR (id='empty' AND last_provider_id IS NULL AND last_model_id IS NULL);
+        )sql")) {
+        std::cerr << "Version 11 did not restore the actual model separately from the explicit choice\n";
         return 1;
     }
     return 0;

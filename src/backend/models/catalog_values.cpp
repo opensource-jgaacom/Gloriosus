@@ -381,6 +381,11 @@ void validate_native_id(const QString &id)
             "Enter a valid model ID.");
 }
 
+void validate_inference_defaults(const InferenceOptions &defaults)
+{
+    validate_defaults(defaults);
+}
+
 void validate(const ModelConfig &config)
 {
     validate(config.id);

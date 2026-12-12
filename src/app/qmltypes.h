@@ -1,6 +1,7 @@
 #pragma once
 
 #include "approvalmodel.h"
+#include "assistantmodel.h"
 #include "chatmodel.h"
 #include "logmodel.h"
 #include "modelcatalog.h"
@@ -23,6 +24,13 @@ public:
     using QObject::QObject;
 
     Q_INVOKABLE QString render(const QString &source, const QFont &font) const;
+};
+
+struct AssistantModelQml {
+    Q_GADGET
+    QML_FOREIGN(AssistantModel)
+    QML_NAMED_ELEMENT(AssistantModel)
+    QML_UNCREATABLE("The application owns the assistant model")
 };
 
 struct ApprovalModelQml {

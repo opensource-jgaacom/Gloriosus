@@ -152,10 +152,15 @@ void constrain_request(InferenceRequest &request, const InferenceTarget &target,
     const auto &effective = target.model.effective;
     const auto &policy = lease.policy();
     InferenceOptions merged;
-    const InferenceOptions *layers[]{&effective.defaults, &target.provider.defaults, &target.model.config.defaults,
-        &policy.task_defaults, &policy.conversation_defaults, &request.options};
-    for (const auto *defaults : layers)
-        merge_options(merged, *defaults);
+    const auto model_defaults = request.model_defaults.value_or(std::array{
+        effective.defaults, target.provider.defaults, target.model.config.defaults});
+    for (const auto &defaults : model_defaults)
+        merge_options(merged, defaults);
+    merge_options(merged, request.assistant_defaults);
+    merge_options(merged, policy.task_defaults);
+    if (!request.stateless_helper)
+        merge_options(merged, policy.conversation_defaults);
+    merge_options(merged, request.options);
 
     // Deployment constraints still apply if a catalog override raises a value.
     auto output_limit = std::min(lease.remainingOutputTokens(), policy.budget.per_attempt_output_tokens);
@@ -165,6 +170,8 @@ void constrain_request(InferenceRequest &request, const InferenceTarget &target,
                 output_limit = std::min(output_limit, *limit);
         }
     };
+    if (request.stateless_helper)
+        output_limit = std::min<quint64>(output_limit, 4096);
     constrain(effective);
     if (target.model.discovered)
         constrain(*target.model.discovered);
@@ -273,6 +280,12 @@ public:
         : database_path_{std::move(database_path)}, registry_{registry}, accounting_{accounting},
           session_log_{std::move(session_log)}, catalog_{std::move(catalog)} {}
 
+    QCoro::Task<std::optional<std::array<InferenceOptions, 3>>> snapshotDefaults(ModelId model) override
+    {
+        const auto target = co_await load_inference_target(database_path_, std::move(model), false);
+        co_return std::array{target.model.effective.defaults, target.provider.defaults, target.model.config.defaults};
+    }
+
     QCoro::Task<InferenceResult> infer(InferenceId id, InferenceRequest request,
         IInferenceEventSink &events, ExecutionContext context) override
     {
@@ -313,14 +326,17 @@ public:
                     return std::holds_alternative<ToolCallContent>(part) || std::holds_alternative<ToolResultContent>(part);
                 });
         });
+        if (request.stateless_helper && (!request.tools.empty() || tool_content))
+            throw std::invalid_argument{"Assistant helpers cannot execute tools."};
         if ((!request.tools.empty() || tool_content) && target.provider.deployment != ProviderConfig::Deployment::LocalServer)
             throw std::invalid_argument{"The execution does not authorize external transfer of tool declarations or exchanges."};
-        const bool explicit_output = request.options.max_output_tokens || policy.conversation_defaults.max_output_tokens;
+        const bool explicit_output = request.options.max_output_tokens ||
+            (!request.stateless_helper && policy.conversation_defaults.max_output_tokens);
         constrain_request(request, target, lease);
         const auto has_context_limit = [](const ModelDescriptor &model) {
             return model.contextTokens || model.context_budget || model.max_input_tokens;
         };
-        if (policy.purpose == execution::Purpose::Chat &&
+        if ((policy.purpose == execution::Purpose::Chat || request.stateless_helper) &&
             (policy.chat_context_tokens || has_context_limit(target.model.effective) ||
              (target.model.discovered && has_context_limit(*target.model.discovered))))
             apply_chat_context(request, target, policy.chat_context_tokens.value_or(1'000'000), explicit_output);
@@ -340,7 +356,9 @@ public:
                     output_policy.restrictWith(result->policy);
         const bool content_logging = output_policy.retention == ContentRetention::PersistentAllowed;
         const SessionLog no_content_log;
-        Attempt attempt{id, context.id, request.model, policy.purpose, policy.conversation, 0};
+        Attempt attempt{id, context.id, request.model,
+            request.stateless_helper ? execution::Purpose::Helper : policy.purpose,
+            request.stateless_helper ? std::nullopt : policy.conversation, 0};
         const auto output_tokens = *request.options.max_output_tokens;
         AccountingSink sink(events, attempt, output_tokens, deadline, content_logging ? session_log_ : no_content_log, streaming, log_id);
         openai::Dispatch dispatch{policy.external_endpoints, policy.budget.request_bytes, policy.budget.response_bytes,

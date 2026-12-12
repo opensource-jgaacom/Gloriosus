@@ -1,4 +1,6 @@
 #include "conversation_service.h"
+
+#include "../assistant/service.h"
 #include "history.h"
 
 #include "../execution/execution_registry.h"
@@ -55,6 +57,7 @@ struct Chat {
 
     bool writing = false;
     bool unsaved_reply = false;
+    std::shared_ptr<void> assistant_reference;
 
     bool busy() const { return writing || (task && !task->isReady()); }
     bool persistent() const { return conversation.summary.options.storage == StoragePolicy::Persistent; }
@@ -283,10 +286,13 @@ public:
     Session(IInferenceService &inference, execution::Registry &registry, IEventSource &events,
             std::function<InferenceTimeouts()> profile_timeouts, inference::SessionLog session_log, QString path,
             std::function<RootTemplate()> profile_prompt, IModelService *models, tools::Gateway *tools,
-            std::function<bool()> web_enabled, mcp::Service *mcp)
+            std::function<bool()> web_enabled, mcp::Service *mcp, assistant::Service *assistants)
         : inference_{inference}, registry_{registry}, events_{events},
-          profile_timeouts_{std::move(profile_timeouts)}, session_log_{std::move(session_log)}, history_{std::move(path)},
-          profile_prompt_{std::move(profile_prompt)}, models_{models}, tools_{tools}, web_enabled_{std::move(web_enabled)}, mcp_{mcp} {}
+          profile_timeouts_{std::move(profile_timeouts)}, session_log_{std::move(session_log)}, history_{path},
+          profile_prompt_{std::move(profile_prompt)}, models_{models}, tools_{tools}, web_enabled_{std::move(web_enabled)}, mcp_{mcp},
+          owned_assistants_{!assistants && !path.isEmpty() ? assistant::make_service(
+              path, events, models, profile_prompt_, &inference) : nullptr},
+          assistants_{assistants ? assistants : owned_assistants_.get()} {}
 
     QCoro::Task<void> restore() override
     {
@@ -337,6 +343,9 @@ public:
         accept();
         validate(options);
         const bool persistent = options.storage == StoragePolicy::Persistent;
+        const auto resolved = co_await resolve_assistant(options.assistant);
+        options.assistant = resolved.definition.id;
+        auto reference = !persistent && assistants_ ? assistants_->reference(options.assistant) : nullptr;
         if (!persistent && std::ranges::count_if(chats_, [](const Chat &chat) { return !chat.persistent(); }) >= max_chats)
             throw std::invalid_argument{"Delete an existing private chat before starting another."};
         const ConversationId id{QUuid::createUuid()};
@@ -356,12 +365,13 @@ public:
             co_await history_.create(summary);
         }
         chats_.push_front(Chat{Conversation{std::move(summary), {}, {}}, {}});
+        chats_.front().assistant_reference = std::move(reference);
         LFLOG_TRACE << "Created chat " << log_id(id, persistent);
         emit events_.eventReceived({BackendEvent::ConversationChanged{id}});
         co_return id;
     }
 
-    QCoro::Task<void> update(ConversationId id, ConversationOptions options) override
+    QCoro::Task<void> update(ConversationId id, ConversationOptions options, bool forget_last_model) override
     {
         accept();
         validate(options);
@@ -371,21 +381,42 @@ public:
         if (options.storage != chat.conversation.summary.options.storage)
             throw std::invalid_argument{"Chat storage policy cannot be changed."};
         QScopedValueRollback writing{chat.writing, true};
+        const auto previous = chat.conversation.summary.options.assistant;
+        if (!options.assistant.isValid())
+            options.assistant = previous;
+        if (options.assistant != previous)
+            co_await resolve_assistant(options.assistant);
+        const bool reassign_ram = !chat.persistent() && options.assistant != previous && assistants_;
+        auto reference = reassign_ram ? assistants_->reference(options.assistant) : nullptr;
         ConversationSummary summary{id, std::move(options), QDateTime::currentMSecsSinceEpoch()};
+        if (!forget_last_model)
+            summary.last_model = chat.conversation.summary.last_model;
         if (chat.persistent())
             co_await history_.update(summary);
         chat.conversation.summary = std::move(summary);
+        if (reassign_ram)
+            chat.assistant_reference = std::move(reference);
         emit events_.eventReceived({BackendEvent::ConversationChanged{id}});
     }
 
-    QCoro::Task<ExpandedPrompt> preview(ConversationId id, ConversationOptions options) override
+    QCoro::Task<ExpandedPrompt> preview(ConversationId id, ConversationOptions options, std::optional<ModelId> fallback) override
     {
         accept();
         validate(options);
-        const auto &stored = find(id)->conversation.summary.options;
+        const auto summary = find(id)->conversation.summary;
+        const auto &stored = summary.options;
         options.storage = stored.storage;
-        const auto model_id = stored.model;
-        const auto model = co_await authorized_model(model_id);
+        const auto clock = QDateTime::currentDateTimeUtc();
+        const auto profile = profile_prompt_ ? profile_prompt_() : RootTemplate{};
+        const auto resolved = co_await resolve_assistant(options.assistant.isValid() ? options.assistant : stored.assistant);
+        const auto selected_model = options.model ? options.model : summary.selectedModel();
+        std::optional<ModelDescriptor> model;
+        QStringList warnings;
+        try {
+            model = co_await chat_model(selected_model, resolved.definition.preferred_model, fallback);
+        } catch (const std::invalid_argument &error) {
+            warnings.append(QString::fromUtf8(error.what()));
+        }
         std::vector<AdvertisedTool> tools;
         if (tools_ && model && supports_tools(*model)) {
             const auto scope = registry_.registerExecution({
@@ -395,7 +426,11 @@ public:
             const auto release = qScopeGuard([&] { retire(scope); });
             tools = co_await tools_->advertise(InferenceId{QUuid::createUuid()}, ExecutionContext{scope, {}, {}});
         }
-        co_return expand_root(options, model, tools);
+        auto preview = expand_root(options, resolved, profile, clock, model, tools);
+        preview.warnings.append(warnings);
+        preview.parent_template = assistant::compose_root(profile, resolved, {});
+        preview.context.prepend(status("Personality: %1").arg(resolved.personality.name));
+        co_return preview;
     }
 
     QCoro::Task<ExecutionId> submit(ConversationId id, SubmitMessage message) override
@@ -406,6 +441,11 @@ public:
         if (chat.busy())
             throw std::invalid_argument{"This chat is already generating a reply."};
         QScopedValueRollback writing{chat.writing, true};
+        const auto clock = QDateTime::currentDateTimeUtc();
+        const auto root_profile = profile_prompt_ ? profile_prompt_() : RootTemplate{};
+        const auto options = conversation.summary.options;
+        const auto resolved = co_await resolve_assistant(options.assistant);
+        const auto reference = assistants_ ? assistants_->reference(resolved.definition.id, resolved.personality.id) : nullptr;
         Conversation stored;
         if (chat.persistent()) {
             if (chat.unsaved_reply)
@@ -422,11 +462,17 @@ public:
         if (!text || text->text.size() > max_prompt || text->text.trimmed().isEmpty())
             throw std::invalid_argument{"Enter a text message of up to 16384 characters."};
 
-        const auto &options = previous.summary.options;
-        const auto model = message.model ? message.model : options.model;
+        const auto &preferred_model = resolved.definition.preferred_model;
+        const auto selected_model = message.model ? message.model : previous.summary.selectedModel();
+        const auto descriptor = co_await chat_model(selected_model, preferred_model, message.fallback_model);
+        std::optional<ModelId> model;
+        if (descriptor)
+            model = descriptor->id;
+        else if (!models_)
+            model = selected_model ? selected_model : preferred_model ? preferred_model : message.fallback_model;
         if (!model)
             throw std::invalid_argument{"Select a chat model first."};
-        const auto descriptor = co_await authorized_model(model);
+        auto model_defaults = co_await inference_.snapshotDefaults(*model);
         const bool enable_tools = tools_ && descriptor && supports_tools(*descriptor);
         const auto profile = profile_timeouts_ ? profile_timeouts_() : InferenceTimeouts{};
         const auto answer = options.timeouts.answer.value_or(profile.answer.value_or(0s));
@@ -464,7 +510,7 @@ public:
         const MessageId reply{QUuid::createUuid()};
         ContentPolicy input_policy;
         auto history = text_history(previous, input_policy);
-        auto root = expand_root(options, descriptor, catalog);
+        auto root = expand_root(options, resolved, root_profile, clock, descriptor, catalog);
         if (!root.text.isEmpty())
             history.insert(history.begin(), Message{{QUuid::createUuid()}, Message::Role::System,
                                                     {TextContent{std::move(root.text)}}});
@@ -473,8 +519,12 @@ public:
         InferenceRequest request{*model, Operation::Generate, std::move(history), {Modality::Text},
             {}, std::move(message.options), {}, std::move(input_policy)};
 
+        request.assistant_defaults = resolved.definition.defaults;
+        request.model_defaults = std::move(model_defaults);
         auto summary = previous.summary;
-        summary.options.model = *model;
+        if (message.model == model)
+            summary.options.model = message.model;
+        summary.last_model = model;
         summary.updated_at = QDateTime::currentMSecsSinceEpoch();
         ConversationExecution state{execution, reply, {}, false, {}};
         if (chat.persistent()) {
@@ -491,7 +541,7 @@ public:
                     << " in conversation " << log_id(id, chat.persistent())
                     << ", provider=" << log_id(model->provider) << ", model=" << model->model.toStdString()
                     << ", context messages=" << request.messages.size();
-        chat.task = run(chat, std::move(request), std::move(catalog));
+        chat.task = run(chat, std::move(request), std::move(catalog), reference);
         release.dismiss();
         emit events_.eventReceived({BackendEvent::ExecutionStarted{execution, id}});
         emit events_.eventReceived({BackendEvent::ConversationChanged{id}});
@@ -604,31 +654,64 @@ private:
         return permissions;
     }
 
-    QCoro::Task<std::optional<ModelDescriptor>> authorized_model(std::optional<ModelId> id)
+    QCoro::Task<assistant::Resolved> resolve_assistant(assistant::AssistantId id)
     {
-        if (models_ && id) {
-            const auto providers = co_await models_->providers();
-            const auto provider = std::ranges::find(providers, id->provider, &ProviderConfig::id);
-            if (provider != providers.end() && provider->enabled &&
-                provider->deployment == ProviderConfig::Deployment::LocalServer) {
-                const auto models = co_await models_->models();
-                const auto model = std::ranges::find(models, *id, &ModelDescriptor::id);
-                if (model != models.end())
-                    co_return *model;
-            }
+        if (assistants_)
+            co_return co_await assistants_->resolve(id);
+        // Sessions without a profile still use a valid neutral definition.
+        static const assistant::AssistantId transient{QUuid::createUuid()};
+        if (id.isValid() && id != transient)
+            throw std::invalid_argument{"The selected assistant no longer exists."};
+        co_return assistant::Resolved{{transient, QStringLiteral("Zen")}, {assistant::neutral_id, status("Neutral")}};
+    }
+
+    QCoro::Task<std::optional<ModelDescriptor>> chat_model(std::optional<ModelId> selected_model,
+        std::optional<ModelId> preference, std::optional<ModelId> fallback = {})
+    {
+        if (!models_)
+            co_return std::nullopt;
+        const auto providers = co_await models_->providers();
+        const auto available = co_await models_->models();
+        const auto eligible = [&providers](const ModelDescriptor &model) {
+            const auto provider = std::ranges::find(providers, model.id.provider, &ProviderConfig::id);
+            if (provider == providers.end() || !provider->enabled ||
+                provider->deployment != ProviderConfig::Deployment::LocalServer)
+                return false;
+            if (model.operations.empty())
+                return true;
+            const auto operation = std::ranges::find(model.operations, Operation::Generate, &OperationDescriptor::operation);
+            return operation != model.operations.end() && accepts_text_exchange(*operation) &&
+                std::ranges::none_of(operation->features, [](const auto &feature) {
+                    return feature.feature == OperationDescriptor::Feature::StreamingOutput &&
+                        feature.support == Support::Unsupported;
+                });
+        };
+        const auto find_model = [&](const std::optional<ModelId> &id) -> const ModelDescriptor * {
+            if (!id)
+                return nullptr;
+            const auto match = std::ranges::find(available, *id, &ModelDescriptor::id);
+            return match != available.end() && eligible(*match) ? &*match : nullptr;
+        };
+        if (const auto *selected = find_model(selected_model))
+            co_return *selected;
+        if (preference) {
+            if (const auto *preferred = find_model(preference))
+                co_return *preferred;
+            throw std::invalid_argument{"The assistant’s preferred model is unavailable. Enable it in Models or choose a different chat model."};
         }
+        if (const auto *last_used = find_model(fallback))
+            co_return *last_used;
+        if (const auto first = std::ranges::find_if(available, eligible); first != available.end())
+            co_return *first;
         co_return std::nullopt;
     }
 
-    ExpandedPrompt expand_root(const ConversationOptions &options, const std::optional<ModelDescriptor> &model,
-                               std::span<const AdvertisedTool> tools) const
+    static ExpandedPrompt expand_root(const ConversationOptions &options, const assistant::Resolved &resolved,
+        const RootTemplate &profile, const QDateTime &clock, const std::optional<ModelDescriptor> &model,
+        std::span<const AdvertisedTool> tools)
     {
-        const auto profile = profile_prompt_ ? profile_prompt_() : RootTemplate{};
-        if (profile.text.size() > max_prompt)
-            throw std::invalid_argument{"The profile root prompt exceeds 16384 characters."};
-        auto root = prompts::compose(prompts::compose(factory_root_prompt, profile),
-                                     {options.prompt_mode, options.root_prompt});
-        return prompts::expand(std::move(root), {QDateTime::currentDateTimeUtc(), model, tools});
+        return prompts::expand(assistant::compose_root(profile, resolved, {options.prompt_mode, options.root_prompt}),
+            {clock, model, tools});
     }
 
     void retire(ExecutionId execution)
@@ -646,7 +729,8 @@ private:
         chat.unsaved_reply = false;
     }
 
-    QCoro::Task<void> run(Chat &chat, InferenceRequest request, std::vector<AdvertisedTool> catalog)
+    QCoro::Task<void> run(Chat &chat, InferenceRequest request, std::vector<AdvertisedTool> catalog,
+        std::shared_ptr<void> assistant_reference)
     {
         // Submit returns the accepted ID and stores the owned task before it can finish.
         QTimer start;
@@ -748,6 +832,7 @@ private:
             conversation.messages.clear();
             conversation.executions.clear();
         }
+        assistant_reference.reset();
         emit events_.eventReceived(changed);
         emit events_.eventReceived(finished);
         emit events_.eventReceived({BackendEvent::ConversationChanged{conversation_id}});
@@ -764,6 +849,8 @@ private:
     tools::Gateway *tools_;
     std::function<bool()> web_enabled_;
     mcp::Service *mcp_;
+    std::unique_ptr<assistant::Service> owned_assistants_;
+    assistant::Service *assistants_;
     std::list<Chat> chats_;
     bool stopping_ = false;
 };
@@ -774,11 +861,11 @@ std::unique_ptr<Service> make_service(IInferenceService &inference, execution::R
                                       IEventSource &events, std::function<InferenceTimeouts()> profile_timeouts,
                                       inference::SessionLog session_log, QString database_path,
                                       std::function<RootTemplate()> profile_prompt, IModelService *models, tools::Gateway *tools,
-                                      std::function<bool()> web_enabled, mcp::Service *mcp)
+                                      std::function<bool()> web_enabled, mcp::Service *mcp, assistant::Service *assistants)
 {
     return std::make_unique<Session>(inference, registry, events, std::move(profile_timeouts),
                                      std::move(session_log), std::move(database_path),
-                                     std::move(profile_prompt), models, tools, std::move(web_enabled), mcp);
+                                     std::move(profile_prompt), models, tools, std::move(web_enabled), mcp, assistants);
 }
 
 } // namespace gloriosus::chat

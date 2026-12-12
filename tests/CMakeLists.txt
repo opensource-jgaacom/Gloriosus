@@ -84,3 +84,12 @@ qt_add_executable(audio_test audio_test.cpp)
 target_link_libraries(audio_test PRIVATE gloriosus-audio Qt6::Network)
 add_test(NAME audio COMMAND audio_test)
 set_tests_properties(audio PROPERTIES TIMEOUT 20)
+
+qt_add_executable(assistant_test assistant_test.cpp)
+target_include_directories(assistant_test PRIVATE "${PROJECT_SOURCE_DIR}/src/app")
+target_link_libraries(assistant_test PRIVATE gloriosus-backend gloriosus-ui gloriosus-uiplugin
+    SQLite::SQLite3 QCoro6::Core Qt6::Quick Qt6::QuickControls2 Qt6::Network)
+add_test(NAME assistants COMMAND assistant_test "${CMAKE_CURRENT_BINARY_DIR}/assistant-screenshots")
+set_tests_properties(assistants PROPERTIES
+    TIMEOUT 25
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")

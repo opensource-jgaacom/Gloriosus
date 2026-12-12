@@ -50,7 +50,11 @@ ConversationSummary read_summary(const Statement &row)
     if (!row.isNull(8) && !row.isNull(9))
         options.model = ModelId{{read_id(row, 8)}, row.text(9)};
     options.prompt_mode = static_cast<PromptMode>(row.integer(10));
-    return {{read_id(row, 0)}, std::move(options), row.integer64(2)};
+    options.assistant = {read_id(row, 11)};
+    std::optional<ModelId> last_model;
+    if (!row.isNull(12) && !row.isNull(13))
+        last_model = ModelId{{read_id(row, 12)}, row.text(13)};
+    return {{read_id(row, 0)}, std::move(options), row.integer64(2), std::move(last_model)};
 }
 
 std::optional<qint64> seconds(std::optional<std::chrono::seconds> value)
@@ -69,14 +73,17 @@ void write_summary(Database &db, const ConversationSummary &summary, const char 
         catalog::encode(options.defaults), options.root_prompt,
         std::optional<qint64>{options.context_tokens}, seconds(options.timeouts.http), seconds(options.timeouts.answer),
         options.model ? std::optional{key(options.model->provider)} : std::nullopt,
-        options.model ? std::optional{options.model->model} : std::nullopt, static_cast<int>(options.prompt_mode));
+        options.model ? std::optional{options.model->model} : std::nullopt, static_cast<int>(options.prompt_mode), key(options.assistant),
+        summary.last_model ? std::optional{key(summary.last_model->provider)} : std::nullopt,
+        summary.last_model ? std::optional{summary.last_model->model} : std::nullopt);
     if (db.changes() != 1)
         throw std::runtime_error{"This conversation no longer exists in the database."};
 }
 
 constexpr auto update_sql = R"sql(
     UPDATE conversations SET title=?2, updated_at=?3, defaults=?4, root_prompt=?5, context_tokens=?6,
-        http_seconds=?7, answer_seconds=?8, provider_id=?9, model_id=?10, prompt_mode=?11 WHERE id=?1
+        http_seconds=?7, answer_seconds=?8, provider_id=?9, model_id=?10, prompt_mode=?11, assistant_id=?12,
+        last_provider_id=?13, last_model_id=?14 WHERE id=?1
 )sql";
 
 int encode_outcome(Outcome outcome)
@@ -240,7 +247,8 @@ QCoro::Task<std::vector<ConversationSummary>> History::list() const
     return database_task(path_, "list conversations", Access::Read, [](Database &db) {
         auto rows = db.prepare(R"sql(
             SELECT id, title, updated_at, defaults, root_prompt, context_tokens, http_seconds,
-                answer_seconds, provider_id, model_id, prompt_mode FROM conversations ORDER BY updated_at DESC
+                answer_seconds, provider_id, model_id, prompt_mode, assistant_id, last_provider_id, last_model_id
+            FROM conversations ORDER BY updated_at DESC
         )sql");
         std::vector<ConversationSummary> result;
         while (rows.next())
@@ -256,7 +264,8 @@ QCoro::Task<Conversation> History::load(ConversationId id) const
         db.execute("BEGIN", "begin conversation read");
         auto header = db.prepare(R"sql(
             SELECT id, title, updated_at, defaults, root_prompt, context_tokens, http_seconds,
-                answer_seconds, provider_id, model_id, prompt_mode FROM conversations WHERE id=?
+                answer_seconds, provider_id, model_id, prompt_mode, assistant_id, last_provider_id, last_model_id
+            FROM conversations WHERE id=?
         )sql", key(id));
         if (!header.next())
             throw std::runtime_error{"This conversation no longer exists in the database."};
@@ -300,7 +309,8 @@ QCoro::Task<void> History::create(ConversationSummary summary) const
         [summary = std::move(summary)](Database &db) {
             write_summary(db, summary, R"sql(
                 INSERT INTO conversations (id, title, updated_at, defaults, root_prompt, context_tokens,
-                    http_seconds, answer_seconds, provider_id, model_id, prompt_mode) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    http_seconds, answer_seconds, provider_id, model_id, prompt_mode, assistant_id, last_provider_id, last_model_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             )sql");
         });
 }

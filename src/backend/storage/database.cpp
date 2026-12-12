@@ -1,9 +1,13 @@
 #include "database.h"
+#include "../models/catalog_values.h"
 
+#include <gloriosus/assistant.h>
 #include <gloriosus/logging.h>
 
 #include <QCoroFuture>
+#include <QDateTime>
 #include <QFile>
+#include <QUuid>
 #include <QPromise>
 #include <QThreadPool>
 
@@ -165,6 +169,51 @@ constexpr std::array migrations{
         ) STRICT;
         CREATE INDEX web_search_statistics_source_time ON web_search_statistics(source_id, timestamp);
     )sql",
+    R"sql(
+        CREATE TABLE personalities (
+            id TEXT PRIMARY KEY NOT NULL,
+            name TEXT NOT NULL CHECK(length(trim(name)) > 0),
+            description TEXT NOT NULL, instructions TEXT NOT NULL,
+            created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE TABLE assistants (
+            id TEXT PRIMARY KEY NOT NULL,
+            name TEXT NOT NULL CHECK(length(trim(name)) > 0),
+            description TEXT NOT NULL,
+            root_mode INTEGER NOT NULL CHECK(root_mode IN (0,1,2)),
+            root_template TEXT NOT NULL, personality_id TEXT NOT NULL,
+            provider_id TEXT, model_id TEXT, defaults TEXT NOT NULL,
+            created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+            CHECK((provider_id IS NULL) = (model_id IS NULL))
+        ) STRICT;
+        -- SQLite cannot add a populated NOT NULL REFERENCES column. Validate the
+        -- relationship with triggers while preserving both transcript tables.
+        ALTER TABLE conversations ADD COLUMN assistant_id TEXT NOT NULL DEFAULT '';
+        CREATE INDEX conversation_assistant ON conversations(assistant_id);
+        CREATE INDEX assistant_personality ON assistants(personality_id);
+        CREATE TRIGGER validate_chat_assistant_insert BEFORE INSERT ON conversations
+        WHEN NOT EXISTS (SELECT 1 FROM assistants WHERE id=NEW.assistant_id)
+        BEGIN SELECT RAISE(ABORT, 'Invalid chat assistant'); END;
+        CREATE TRIGGER validate_chat_assistant_update BEFORE UPDATE OF assistant_id ON conversations
+        WHEN NOT EXISTS (SELECT 1 FROM assistants WHERE id=NEW.assistant_id)
+        BEGIN SELECT RAISE(ABORT, 'Invalid chat assistant'); END;
+        CREATE TRIGGER protect_chat_assistant BEFORE DELETE ON assistants
+        WHEN EXISTS (SELECT 1 FROM conversations WHERE assistant_id=OLD.id)
+          OR EXISTS (SELECT 1 FROM config WHERE key='default_assistant_id' AND value=OLD.id)
+        BEGIN SELECT RAISE(ABORT, 'Assistant is referenced'); END;
+    )sql",
+    R"sql(
+        ALTER TABLE conversations ADD COLUMN last_provider_id TEXT;
+        ALTER TABLE conversations ADD COLUMN last_model_id TEXT
+            CHECK((last_provider_id IS NULL) = (last_model_id IS NULL));
+        UPDATE conversations SET (last_provider_id, last_model_id) = (
+            SELECT stats.provider_id, stats.model_id
+            FROM conversation_turns AS turn
+            JOIN inference_statistics AS stats ON stats.execution_id=turn.execution_id
+            WHERE turn.conversation_id=conversations.id AND stats.conversation_id=conversations.id
+            ORDER BY turn.position DESC, stats.started_at DESC, stats.id DESC LIMIT 1
+        );
+    )sql",
 };
 constexpr int current_version = migrations.size();
 
@@ -248,6 +297,45 @@ bool write_version(sqlite3 *db, int version)
         check("write schema version", sqlite3_step(update.get()), SQLITE_DONE);
 }
 
+bool ensure_default_assistant(sqlite3 *db)
+{
+    const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces).toUtf8();
+    const auto create = prepare(db, R"sql(
+        INSERT INTO assistants
+        SELECT ?1, 'Zen', '', 0, '', ?4,
+               NULL, NULL, ?2,
+               ?3, ?3
+        WHERE NOT EXISTS (
+            SELECT 1 FROM config JOIN assistants ON assistants.id=config.value
+            WHERE config.key='default_assistant_id')
+    )sql", "prepare default assistant");
+    const auto defaults = catalog::encode(InferenceOptions{}).toUtf8();
+    const auto neutral = assistant::neutral_id.value.toString(QUuid::WithoutBraces).toUtf8();
+    if (!create || !check("bind default assistant", sqlite3_bind_text(create.get(), 1, id.constData(),
+            id.size(), SQLITE_TRANSIENT)) ||
+            !check("bind default assistant options", sqlite3_bind_text(create.get(), 2, defaults.constData(),
+                defaults.size(), SQLITE_TRANSIENT)) ||
+            !check("bind default assistant timestamp", sqlite3_bind_int64(create.get(), 3, QDateTime::currentMSecsSinceEpoch())) ||
+            !check("bind neutral personality", sqlite3_bind_text(create.get(), 4, neutral.constData(),
+                neutral.size(), SQLITE_TRANSIENT)) ||
+            !check("ensure default assistant", sqlite3_step(create.get()), SQLITE_DONE))
+        return false;
+    if (sqlite3_changes(db)) {
+        const auto designate = prepare(db, R"sql(
+            INSERT INTO config(key,value) VALUES ('default_assistant_id',?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        )sql", "prepare default assistant designation");
+        if (!designate || !check("bind default assistant designation", sqlite3_bind_text(designate.get(),
+                1, id.constData(), id.size(), SQLITE_TRANSIENT)) ||
+                !check("designate default assistant", sqlite3_step(designate.get()), SQLITE_DONE))
+            return false;
+    }
+    return execute(db, R"sql(
+        UPDATE conversations SET assistant_id=(SELECT value FROM config WHERE key='default_assistant_id')
+        WHERE assistant_id=''
+    )sql", "backfill chat assistants");
+}
+
 bool migrate(const QString &path)
 {
     sqlite3 *raw = nullptr;
@@ -287,7 +375,7 @@ bool migrate(const QString &path)
             return false;
         }
     }
-    if (!execute(raw, "COMMIT", "commit migration transaction"))
+    if (!ensure_default_assistant(raw) || !execute(raw, "COMMIT", "commit migration transaction"))
         return false;
     LFLOG_DEBUG << "SQLite schema version " << current_version << " is ready";
     return true;

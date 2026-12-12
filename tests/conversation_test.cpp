@@ -969,7 +969,7 @@ public:
     QCoro::Task<std::vector<ConversationSummary>> list() override { co_return std::vector{snapshot.summary}; }
     QCoro::Task<Conversation> get(ConversationId) override { co_return snapshot; }
     QCoro::Task<ConversationId> create(ConversationOptions) override { co_return ConversationId{}; }
-    QCoro::Task<void> update(ConversationId, ConversationOptions) override { co_return; }
+    QCoro::Task<void> update(ConversationId, ConversationOptions, bool) override { co_return; }
     QCoro::Task<ExecutionId> submit(ConversationId, SubmitMessage) override { co_return ExecutionId{}; }
     QCoro::Task<void> cancel(ExecutionId) override { co_return; }
     QCoro::Task<void> remove(ConversationId) override { co_return; }

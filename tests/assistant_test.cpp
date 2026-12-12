@@ -1,0 +1,714 @@
+#include "assistant/service.h"
+#include "assistantmodel.h"
+#include "approvalmodel.h"
+#include "chatmodel.h"
+#include "conversation/conversation_service.h"
+#include "execution/execution_registry.h"
+#include "logmodel.h"
+#include "mcpmodel.h"
+#include "modelcatalog.h"
+#include "models/model_service.h"
+#include "proxymodel.h"
+#include "searchmodel.h"
+#include "storage/database.h"
+#include "storage/database_task.h"
+#include "tools/approvals.h"
+#include "tools/gateway.h"
+#include "tools/mcp/service.h"
+#include "tools/search_sources.h"
+#include "voicemodel.h"
+
+#include <QCoroTimer>
+#include <QDir>
+#include <QFile>
+#include <QFontInfo>
+#include <QGuiApplication>
+#include <QImage>
+#include <QKeyEvent>
+#include <QPalette>
+#include <QQmlApplicationEngine>
+#include <QQmlExtensionPlugin>
+#include <QQuickItem>
+#include <QQuickStyle>
+#include <QQuickWindow>
+#include <QSettings>
+#include <QTemporaryDir>
+
+#include <iostream>
+#include <source_location>
+#include <stdexcept>
+
+Q_IMPORT_QML_PLUGIN(GloriosusQmlPlugin)
+
+namespace {
+
+using namespace gloriosus;
+using namespace std::chrono_literals;
+
+void expect(bool success, const char *description)
+{
+    if (!success)
+        throw std::runtime_error{description};
+}
+
+QCoro::Task<void> until(auto test, std::source_location caller = std::source_location::current())
+{
+    QTimer tick;
+    tick.setSingleShot(true);
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!test() && std::chrono::steady_clock::now() < deadline) {
+        tick.start(5ms);
+        co_await qCoro(tick).waitForTimeout();
+    }
+    if (!test())
+        throw std::runtime_error{"Timed out waiting for assistant test condition at line " + std::to_string(caller.line())};
+}
+
+template<class T>
+QCoro::Task<QString> refused(QCoro::Task<T> call)
+{
+    try {
+        co_await call;
+    } catch (const std::exception &error) {
+        co_return QString::fromUtf8(error.what());
+    }
+    co_return QString{};
+}
+
+QString key(auto id) { return id.value.toString(QUuid::WithoutBraces); }
+
+class Inference final : public IInferenceService {
+public:
+    explicit Inference(execution::Registry &registry) : registry_{registry} {}
+    QCoro::Task<InferenceResult> infer(InferenceId id, InferenceRequest request,
+        IInferenceEventSink &, ExecutionContext context) override
+    {
+        auto lease = registry_.acquire(context.id, request.model);
+        lease.charge(id, 1);
+        expect(!request.stateless_helper || (!lease.policy().conversation && request.tools.empty()),
+            "The helper used synthetic chat state or acquired tools.");
+        expect(!context.cancellation.stop_requested(), "A cancelled helper reached inference.");
+        last_context = context;
+        requests.push_back(std::move(request));
+        QTimer timer;
+        timer.setSingleShot(true);
+        while (hold && !lease.cancellation().stop_requested() && !context.cancellation.stop_requested()) {
+            timer.start(5ms);
+            co_await qCoro(timer).waitForTimeout();
+        }
+        if (lease.cancellation().stop_requested() || context.cancellation.stop_requested())
+            throw std::runtime_error{"Cancelled by fixture."};
+        InferenceResult result;
+        result.content = {TextContent{QStringLiteral("Reply")}};
+        result.finish_reason = InferenceResult::FinishReason::Completed;
+        result.output_policy = context.input_policy;
+        co_return result;
+    }
+
+    execution::Registry &registry_;
+    std::vector<InferenceRequest> requests;
+    ExecutionContext last_context;
+    bool hold = false;
+};
+
+class Sink final : public IInferenceEventSink {
+public:
+    QCoro::Task<void> publish(InferenceEvent, std::stop_token) override { co_return; }
+};
+
+QString system_text(const InferenceRequest &request)
+{
+    if (request.messages.empty() || request.messages.front().role != Message::Role::System)
+        return {};
+    return std::get<TextContent>(request.messages.front().content.front()).text;
+}
+
+QCoro::Task<int> count_chats(QString path)
+{
+    co_return co_await storage::database_task(path, "count chats", storage::Access::Read, [](storage::Database &db) {
+        auto rows = db.prepare("SELECT count(*) FROM conversations");
+        rows.next();
+        return rows.integer(0);
+    });
+}
+
+QCoro::Task<void> backend(QString path, assistant::Service &assistants, chat::Service &chats,
+    Inference &inference, IEventSource &events, ModelId model)
+{
+    const auto original = co_await assistants.resolve();
+    expect(original.definition.id.isValid() && original.definition.name == "Zen" &&
+        original.personality.id == assistant::neutral_id && original.personality.instructions.isEmpty(),
+        "Bootstrap did not create a neutral default named Zen.");
+    auto first = (co_await assistants.catalog());
+    expect(first.assistants.size() == 1 && first.personalities.size() == 6, "Unexpected packaged or default count.");
+    expect((co_await refused(assistants.remove(original.definition.id))).contains("default"),
+        "Deleting the default succeeded or produced no reason.");
+
+    auto custom_default = original.definition;
+    custom_default.name = "Renamed default";
+    co_await assistants.save(custom_default);
+    expect(co_await storage::initialize_database(path), "Restart failed.");
+    expect((co_await assistants.resolve()).definition.name == custom_default.name &&
+        (co_await assistants.catalog()).assistants.size() == 1, "Restart overwrote the edited default.");
+
+    co_await storage::database_task(path, "break default fixture", storage::Access::Write, [](storage::Database &db) {
+        db.write("DELETE FROM config WHERE key='default_assistant_id'");
+    });
+    expect(co_await storage::initialize_database(path), "Missing default repair failed.");
+    const auto repaired_definition = (co_await assistants.resolve()).definition;
+    const auto repaired = repaired_definition.id;
+    expect(repaired != original.definition.id && repaired_definition.name == "Zen" &&
+        (co_await assistants.catalog()).assistants.size() == 2 &&
+        (co_await assistants.resolve(original.definition.id)).definition.name == custom_default.name,
+        "Default repair did not create Zen alongside the existing definition.");
+
+    int assistant_changes = 0;
+    int default_changes = 0;
+    int personality_changes = 0;
+    std::optional<BackendEvent::ExecutionFinished> finished;
+    QObject observer;
+    QObject::connect(&events, &IEventSource::eventReceived, &observer, [&](const BackendEvent &event) {
+        assistant_changes += std::holds_alternative<BackendEvent::AssistantChanged>(event.payload);
+        default_changes += std::holds_alternative<BackendEvent::DefaultAssistantChanged>(event.payload);
+        personality_changes += std::holds_alternative<BackendEvent::PersonalityChanged>(event.payload);
+        if (const auto *result = std::get_if<BackendEvent::ExecutionFinished>(&event.payload))
+            finished = *result;
+    });
+
+    const auto saved = co_await chats.create({});
+    ConversationOptions ram;
+    ram.storage = StoragePolicy::MemoryOnly;
+    const auto private_chat = co_await chats.create(ram);
+    ram.storage = StoragePolicy::Temporary;
+    const auto temporary = co_await chats.create(ram);
+    expect((co_await chats.preview(saved, {})).text == "Profile instructions.", "Neutral changed the inherited profile prompt.");
+    expect((co_await chats.get(saved)).summary.options.assistant == repaired &&
+        (co_await chats.get(private_chat)).summary.options.assistant == repaired &&
+        (co_await chats.get(temporary)).summary.options.assistant == repaired &&
+        co_await count_chats(path) == 1, "New chats lacked an assistant or private metadata reached SQLite.");
+    ram.assistant = {QUuid::createUuid()};
+    expect(!(co_await refused(chats.create(ram))).isEmpty(), "An invalid assistant was accepted.");
+
+    assistant::Personality person;
+    person.name = "Custom teacher";
+    person.instructions = "Explain patiently. {timezone}";
+    person.id = co_await assistants.save(person);
+    assistant::Definition definition;
+    definition.name = "Study assistant";
+    definition.root = {PromptMode::Extend, QStringLiteral("Use examples.")};
+    definition.personality = person.id;
+    definition.preferred_model = model;
+    definition.defaults.temperature = 0.4;
+    definition.id = co_await assistants.save(definition);
+    co_await assistants.designateDefault(definition.id);
+    expect((co_await refused(assistants.remove(repaired))).contains("3"), "Reference count omitted saved or RAM chats.");
+    expect((co_await refused(assistants.remove(person.id))).contains("1"), "A referenced personality was deleted.");
+    expect(!(co_await refused(assistants.remove(assistant::neutral_id))).isEmpty(), "Neutral was deleted.");
+    expect((co_await chats.get(saved)).summary.options.assistant == repaired && default_changes == 1,
+        "Changing the default reassigned an existing chat or missed its event.");
+
+    auto options = (co_await chats.get(private_chat)).summary.options;
+    options.assistant = definition.id;
+    options.root_prompt = "Chat instructions.";
+    options.prompt_mode = PromptMode::Extend;
+    co_await chats.update(private_chat, options);
+    const auto preview = co_await chats.preview(private_chat, options);
+    expect(preview.effective_template == "Profile instructions.\nUse examples.\nExplain patiently. {timezone}\nChat instructions."
+        && preview.text.contains("UTC"), "Prompt composition or macro expansion differed from the spec.");
+    options.prompt_mode = PromptMode::Replace;
+    options.root_prompt.clear();
+    expect((co_await chats.preview(private_chat, options)).text.isEmpty(), "Empty chat Replace inherited instructions.");
+    const auto assistant_preview = co_await assistants.preview(definition);
+    expect(assistant_preview.effective_template == preview.parent_template, "Assistant and chat previews do not share composition.");
+
+    inference.hold = true;
+    SubmitMessage message{{TextContent{QStringLiteral("First question")}}};
+    const auto first_turn = co_await chats.submit(private_chat, message);
+    co_await until([&] { return inference.requests.size() == 1; });
+    expect(system_text(inference.requests.back()) == preview.text &&
+        inference.requests.back().assistant_defaults.temperature == 0.4, "Live execution diverged from the preview or defaults.");
+    auto active_edit = (co_await chats.get(private_chat)).summary.options;
+    active_edit.assistant = repaired;
+    expect(!(co_await refused(chats.update(private_chat, active_edit))).isEmpty(), "An active turn allowed an assistant switch.");
+    definition.root = {PromptMode::Replace, QStringLiteral("New role.")};
+    definition.defaults.temperature = 0.8;
+    co_await assistants.save(definition);
+    expect(system_text(inference.requests.back()) == preview.text, "Editing a definition altered an active request.");
+    co_await chats.cancel(first_turn);
+    co_await until([&] { return finished && finished->id == first_turn; });
+    expect(finished->outcome == Outcome::Cancelled, "Chat cancellation did not reach the turn.");
+
+    inference.hold = false;
+    const auto second_turn = co_await chats.submit(private_chat, message);
+    co_await until([&] { return finished && finished->id == second_turn; });
+    expect(system_text(inference.requests.back()).startsWith("New role.\nExplain patiently.") &&
+        inference.requests.back().assistant_defaults.temperature == 0.8, "The next turn did not use live edits.");
+
+    const auto path_to_export = path + ".json";
+    definition.preferred_model->model = "unavailable";
+    co_await assistants.save(definition);
+    expect((co_await refused(chats.submit(private_chat, message))).contains("unavailable"),
+        "A missing preferred model silently fell back.");
+    co_await assistants.exportFile(definition.id, path_to_export);
+    QFile file{path_to_export};
+    expect(file.open(QIODevice::ReadOnly), "Could not read the exported definition.");
+    const auto bytes = file.readAll();
+    file.close();
+    expect(bytes.contains("Explain patiently.") && !bytes.contains("First question") &&
+        !bytes.contains("credential") && !bytes.contains("endpoint"), "Portable export leaked execution or provider configuration.");
+    const auto imported = co_await assistants.importFile(path_to_export, true);
+    expect(imported.assistant != definition.id && imported.personality != person.id && !imported.warnings.isEmpty() &&
+        !(co_await assistants.resolve(imported.assistant)).definition.preferred_model,
+        "Import did not copy definitions or report the unresolved model.");
+    const auto before_bad_import = (co_await assistants.catalog()).personalities.size();
+    expect(file.open(QIODevice::WriteOnly | QIODevice::Truncate), "Could not write an invalid import.");
+    file.write("{\"version\":1,\"kind\":\"assistant\",\"personality\":{\"id\":12}}");
+    file.close();
+    expect(!(co_await refused(assistants.importFile(path_to_export, true))).isEmpty() &&
+        (co_await assistants.catalog()).personalities.size() == before_bad_import, "Invalid import wrote partially.");
+    expect(assistant_changes >= 4 && personality_changes >= 2, "Definition mutations did not publish typed events.");
+
+    Sink sink;
+    const auto parent = inference.registry_.registerExecution({
+        .storage = StoragePolicy::MemoryOnly, .models = {model}, .purpose = execution::Purpose::Helper});
+    ExecutionContext context{parent, {}, std::chrono::steady_clock::now() + 1s,
+        {ContentRetention::ExecutionOnly, {QStringLiteral("test-source")}}};
+    const auto reply = co_await assistants.invoke(definition.id, QStringLiteral("Helper input"), model, {},
+        {PromptMode::Replace, QStringLiteral("Helper role")}, sink, context);
+    expect(inference.requests.back().stateless_helper && inference.last_context.deadline == context.deadline &&
+        reply.output_policy.retention == ContentRetention::ExecutionOnly &&
+        system_text(inference.requests.back()) == "Helper role" && co_await count_chats(path) == 1,
+        "Helper invocation lost its deadline, retention, or root override, or created a chat.");
+    expect(!(co_await refused(assistants.invoke(definition.id, QStringLiteral("Retry"), model, {}, {}, sink, context))).isEmpty(),
+        "A helper exceeded the parent attempt budget.");
+    inference.registry_.retire(parent);
+
+    const auto cancelled_parent = inference.registry_.registerExecution({
+        .storage = StoragePolicy::MemoryOnly, .models = {model}, .purpose = execution::Purpose::Helper});
+    std::stop_source cancellation;
+    cancellation.request_stop();
+    context.id = cancelled_parent;
+    context.cancellation = cancellation.get_token();
+    expect(!(co_await refused(assistants.invoke(definition.id, QStringLiteral("Cancel"), model, {}, {}, sink, context))).isEmpty(),
+        "A cancelled helper was accepted.");
+    inference.registry_.retire(cancelled_parent);
+
+    co_await chats.remove(temporary);
+    co_await chats.remove(private_chat);
+    co_await chats.remove(saved);
+    co_await assistants.remove(repaired);
+    co_await assistants.designateDefault(imported.assistant);
+    const auto active_parent = inference.registry_.registerExecution({
+        .storage = StoragePolicy::MemoryOnly, .models = {model}, .purpose = execution::Purpose::Helper});
+    const auto count = inference.requests.size();
+    inference.hold = true;
+    std::stop_source active_stop;
+    auto active_helper = assistants.invoke(definition.id, QStringLiteral("Held invocation"), model, {}, {}, sink,
+        {active_parent, active_stop.get_token()});
+    co_await until([&] { return inference.requests.size() > count; });
+    definition.personality = imported.personality;
+    co_await assistants.save(definition);
+    expect((co_await refused(assistants.remove(definition.id))).contains("1") &&
+        (co_await refused(assistants.remove(person.id))).contains("1"),
+        "An active helper did not protect its assistant and snapshotted personality.");
+    active_stop.request_stop();
+    expect(!(co_await refused(std::move(active_helper))).isEmpty(), "Cancellation did not stop the active helper.");
+    inference.registry_.retire(active_parent);
+    inference.hold = false;
+
+    const auto unauthorized_parent = inference.registry_.registerExecution({
+        .storage = StoragePolicy::MemoryOnly, .models = {{model.provider, QStringLiteral("other")}},
+        .purpose = execution::Purpose::Helper});
+    expect(!(co_await refused(assistants.invoke(definition.id, QStringLiteral("Blocked"), model, {}, {}, sink,
+        {unauthorized_parent}))).isEmpty(), "Helper model selection widened parent authority.");
+    inference.registry_.retire(unauthorized_parent);
+}
+
+QCoro::Task<void> remembered_chat_models(const QString &path, IEventSource &events, IModelService &models,
+    assistant::Service &assistants, chat::Service &chats, Inference &inference, ModelId preferred)
+{
+    ModelConfig other;
+    other.manual = true;
+    other.id = {preferred.provider, QStringLiteral("previously-used-model")};
+    co_await models.addModel(other);
+
+    assistant::Definition definition;
+    definition.name = QStringLiteral("Model fallback test");
+    definition.id = co_await assistants.save(definition);
+    ConversationOptions options;
+    options.assistant = definition.id;
+    const auto saved = co_await chats.create(options);
+    options.storage = StoragePolicy::MemoryOnly;
+    const auto private_chat = co_await chats.create(options);
+
+    std::optional<ExecutionId> finished;
+    QObject observer;
+    QObject::connect(&events, &IEventSource::eventReceived, &observer, [&](const BackendEvent &event) {
+        if (const auto *terminal = std::get_if<BackendEvent::ExecutionFinished>(&event.payload))
+            finished = terminal->id;
+    });
+    const auto send = [&](ConversationId id, ModelId fallback) -> QCoro::Task<void> {
+        SubmitMessage message{{TextContent{QStringLiteral("Use the resolved model.")}}, {}, {}, fallback};
+        const auto turn = co_await chats.submit(id, std::move(message));
+        co_await until([&] { return finished == turn; });
+    };
+
+    co_await send(saved, other.id);
+    co_await send(private_chat, preferred);
+    expect(inference.requests.back().model == preferred, "The fixture did not switch its application fallback.");
+
+    const auto restarted = chat::make_service(inference, inference.registry_, events, {}, {}, path, {},
+        &models, nullptr, {}, nullptr, &assistants);
+    co_await restarted->restore();
+    const auto restored = co_await restarted->get(saved);
+    expect(restored.summary.last_model == other.id && !restored.summary.options.model &&
+        (co_await restarted->list()).size() == 1, "Restart lost the saved model or persisted private chat metadata.");
+    co_await restarted->shutdown();
+
+    definition.preferred_model = preferred;
+    co_await assistants.save(definition);
+    co_await send(saved, preferred);
+    expect(inference.requests.back().model == other.id, "The assistant preference displaced an available remembered model.");
+    co_await models.setModelEnabled(other.id, false);
+    co_await send(saved, other.id);
+    expect(inference.requests.back().model == preferred && (co_await chats.get(saved)).summary.last_model == preferred,
+        "An unavailable remembered model did not fall back to the assistant’s model.");
+
+    auto selected = (co_await chats.get(saved)).summary.options;
+    selected.model = other.id;
+    co_await chats.update(saved, selected);
+    co_await send(saved, other.id);
+    expect(inference.requests.back().model == preferred &&
+        (co_await chats.get(saved)).summary.options.model == other.id,
+        "An unavailable explicit model did not fall back while preserving the explicit choice.");
+    selected.model.reset();
+    co_await chats.update(saved, selected, true);
+    expect(!(co_await chats.get(saved)).summary.last_model,
+        "Returning to the default model did not clear the remembered selection.");
+
+    co_await chats.remove(saved);
+    co_await chats.remove(private_chat);
+    co_await assistants.remove(definition.id);
+    co_await models.removeModelConfig(other.id);
+}
+
+QQuickItem *find_item(QQuickItem &parent, const QString &name)
+{
+    if (parent.objectName() == name)
+        return &parent;
+    for (auto *child : parent.childItems())
+        if (auto *result = find_item(*child, name))
+            return result;
+    return nullptr;
+}
+
+void click(QObject *button)
+{
+    expect(button && QMetaObject::invokeMethod(button, "clicked"), "Could not activate a GUI control.");
+}
+
+QCoro::Task<void> desktop(const QTemporaryDir &directory, QString screenshots, IEventSource &events,
+    IModelService &models, assistant::Service &assistants, chat::Service &conversations, Inference &inference)
+{
+    AssistantModel assistant_model{assistants, events, models};
+    ChatModel chat_model{conversations, models, events, &conversations};
+    tools::Approvals approvals{events, {}};
+    tools::Gateway gateway{inference.registry_, approvals};
+    const auto mcp = mcp::make_service(directory.filePath("profile.sqlite3"), events, gateway);
+    ApprovalModel approval_model{approvals, events};
+    McpModel mcp_model{*mcp, events};
+    ModelCatalog catalog{models, events};
+    LogModel log;
+    tools::ProxySettings proxies{directory.filePath("proxy.ini")};
+    ProxyModel proxy_model{proxies};
+    tools::SearchSources sources{directory.filePath("search.ini"), directory.filePath("search-secrets.ini")};
+    SearchModel search_model{sources, proxies};
+    QSettings settings{directory.filePath("gui.ini"), QSettings::IniFormat};
+    VoiceModel voice{settings, directory.filePath("voice")};
+    QQmlApplicationEngine engine;
+    engine.setInitialProperties({
+        {"factoryRootPrompt", factory_root_prompt}, {"baseFontPointSize", QFontInfo(QGuiApplication::font()).pointSizeF()},
+        {"preferencesUrl", QUrl::fromLocalFile(settings.fileName())}, {"logModel", QVariant::fromValue(&log)},
+        {"modelCatalog", QVariant::fromValue(&catalog)}, {"mcpModel", QVariant::fromValue(&mcp_model)},
+        {"proxyModel", QVariant::fromValue(&proxy_model)}, {"searchModel", QVariant::fromValue(&search_model)},
+        {"voiceModel", QVariant::fromValue(&voice)}, {"chatModel", QVariant::fromValue(&chat_model)},
+        {"approvalModel", QVariant::fromValue(&approval_model)}, {"assistantModel", QVariant::fromValue(&assistant_model)},
+        {"builtInToolsMarkdown", QString{}}, {"defaultInternalLevel", QStringLiteral("info")},
+        {"qtVersion", QString::fromLatin1(qVersion())}
+    });
+    engine.loadFromModule("Gloriosus", "Main");
+    expect(!engine.rootObjects().isEmpty(), "Main.qml failed to load.");
+    auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().front());
+    expect(window, "The application did not create its main window.");
+    const auto item = [window](const char *name) { return find_item(*window->contentItem(), QLatin1String(name)); };
+    const auto object = [window](const char *name) { return window->findChild<QObject *>(QLatin1String(name)); };
+    std::exception_ptr failure;
+    try {
+        co_await until([&] { return !assistant_model.assistants().isEmpty() && !chat_model.loadingModels(); });
+        expect(!item("nav-assistants"), "Assistants still appeared in the main navigation.");
+        click(item("nav-settings"));
+        auto *settings_pane = item("settingsPane");
+        expect(settings_pane, "Settings did not open.");
+        const auto assistants_active = [&] {
+            return window->property("route") == "settings" && settings_pane->property("section") == "assistants";
+        };
+        click(item("settings-assistants"));
+        expect(assistants_active(), "Settings did not open the Assistants section.");
+        click(item("addAssistantDefinition"));
+        auto *name = item("assistantDefinitionName");
+        auto *save = item("saveAssistantDefinition");
+        expect(name && save && !save->isEnabled(), "A blank draft could be saved.");
+        name->setProperty("text", QStringLiteral("GUI assistant"));
+        expect(save->isEnabled(), "A named assistant draft could not be saved.");
+        click(item("settings-models"));
+        auto *guard = object("assistantDirtyDialog");
+        expect(guard && guard->property("opened").toBool() && assistants_active(),
+            "A dirty editor allowed a settings section change without prompting.");
+        click(item("saveBeforeLeavingAssistant"));
+        co_await until([&] { return settings_pane->property("section") == "models"; });
+        QString created_key;
+        for (const auto &row : assistant_model.assistants()) {
+            const auto entry = row.toMap();
+            if (entry.value("name") == "GUI assistant")
+                created_key = entry.value("key").toString();
+        }
+        expect(!created_key.isEmpty(), "Save before navigating did not commit the draft.");
+
+        click(item("settings-assistants"));
+        co_await until([&] { return name->property("text") == "GUI assistant"; });
+        name->setProperty("text", QStringLiteral("Discard me"));
+        click(item("revertAssistantDefinition"));
+        expect(name->property("text") == "GUI assistant" && !save->isEnabled(), "Revert did not restore the saved draft.");
+
+        name->setProperty("text", QStringLiteral("Conflicting local draft"));
+        auto external = (co_await assistants.resolve({QUuid{created_key}})).definition;
+        external.description = QStringLiteral("Updated by another editor");
+        co_await assistants.save(external);
+        click(item("nav-chat"));
+        co_await until([&] { return guard->property("opened").toBool(); });
+        click(item("saveBeforeLeavingAssistant"));
+        co_await until([&] { return !assistant_model.error().isEmpty(); });
+        expect(assistants_active() && name->property("text") == "Conflicting local draft",
+            "A failed save discarded the draft or navigated away.");
+        click(item("revertAssistantDefinition"));
+        expect(name->property("text") == "GUI assistant", "Revert did not recover from a conflicting edit.");
+
+        auto *appearance = object("appearanceSettings");
+        expect(appearance, "Appearance settings were unavailable.");
+        appearance->setProperty("theme", QStringLiteral("Coffee"));
+        QDir{}.mkpath(screenshots);
+        const struct { int width, height, scale, mode; bool compact; const char *file; } cases[]{
+            {1366, 768, 100, 1, false, "desktop-light.png"},
+            {800, 600, 100, 2, true, "narrow-dark-100.png"},
+            {800, 600, 150, 1, true, "narrow-light-150.png"},
+            {800, 600, 150, 2, true, "narrow-dark-150.png"}
+        };
+        for (const auto &test : cases) {
+            window->resize(test.width, test.height);
+            appearance->setProperty("scale", test.scale);
+            appearance->setProperty("mode", test.mode);
+            appearance->setProperty("sidebarCollapsed", test.compact);
+            name->setProperty("text", QStringLiteral("GUI assistant draft"));
+            co_await until([&] {
+                return window->property("uiScale").toReal() == test.scale / 100.0 &&
+                    window->property("compact").toBool() == test.compact && save->isVisible() && save->isEnabled() &&
+                    (QGuiApplication::palette().window().color().lightness() < 128) == (test.mode == 2);
+            });
+            QTimer frame;
+            frame.setSingleShot(true);
+            frame.start(30ms);
+            co_await qCoro(frame).waitForTimeout();
+            const auto button_bounds = save->mapRectToScene(save->boundingRect());
+            const auto field_bounds = name->mapRectToScene(name->boundingRect());
+            expect(assistants_active() && name->property("text") == "GUI assistant draft" &&
+                button_bounds.left() >= 0 && button_bounds.right() <= window->width() &&
+                button_bounds.bottom() <= window->height() && button_bounds.top() >= 0 &&
+                field_bounds.left() >= 0 && field_bounds.right() <= window->width(), "Resize clipped the editor or lost its draft.");
+            const auto shot = window->grabWindow();
+            expect(!shot.isNull() && shot.save(QDir{screenshots}.filePath(QLatin1String(test.file))),
+                "Could not capture or save the GUI screenshot.");
+            click(item("revertAssistantDefinition"));
+        }
+
+        name->forceActiveFocus();
+        QKeyEvent tab{QEvent::KeyPress, Qt::Key_Tab, Qt::NoModifier};
+        QCoreApplication::sendEvent(window, &tab);
+        expect(window->activeFocusItem() && window->activeFocusItem() != name,
+            "Tab did not advance keyboard focus through the editor.");
+
+        click(item("personalitiesTab"));
+        auto *list = item("assistantDefinitionList");
+        expect(list && QMetaObject::invokeMethod(list, "activated", Q_ARG(QString, assistant_model.neutralKey())),
+            "Could not select the packaged personality.");
+        co_await until([&] { return name->property("readOnly").toBool(); });
+        expect(!save->isVisible(), "A packaged personality exposed a Save action.");
+        const auto duplicate = object("duplicateAssistantDefinition");
+        expect(duplicate && QMetaObject::invokeMethod(duplicate, "triggered"), "Could not duplicate the packaged personality.");
+        expect(!name->property("readOnly").toBool() && save->isEnabled(), "Duplicate did not produce an editable draft.");
+        click(save);
+        co_await until([&] { return assistant_model.personalities().size() == 9 && !assistant_model.busy(); });
+
+        click(item("assistantsTab"));
+        auto *actions_button = item("assistantEditorActions");
+        click(actions_button);
+        auto *designate = object("designateDefaultAssistant");
+        expect(designate && designate->property("enabled").toBool() && QMetaObject::invokeMethod(designate, "triggered"),
+            "The default designation action did not run.");
+        co_await until([&] { return assistant_model.assistants().front().toMap().value("key") == created_key; });
+        auto *protected_delete = object("deleteAssistantDefinition");
+        expect(protected_delete && !protected_delete->property("enabled").toBool(),
+            "The default assistant exposed an enabled deletion action.");
+        if (auto *menu = object("assistantEditorMenu"))
+            QMetaObject::invokeMethod(menu, "close");
+        click(item("nav-chat"));
+        click(item("newPrivateChatButton"));
+        co_await until([&] { return chat_model.chatSettings().value("assistant") == created_key; });
+        auto *picker = item("chatAssistantPicker");
+        expect(picker && picker->isVisible() && picker->isEnabled(), "The chat assistant selector was unavailable.");
+        auto *model_picker = item("chatModelPicker");
+        auto *assistant_label = item("chatAssistantLabel");
+        auto *model_label = item("chatModelLabel");
+        expect(model_picker && model_picker->isVisible() && assistant_label && model_label &&
+            !assistant_label->isVisible() && !model_label->isVisible(),
+            "The narrow chat header did not keep both pickers visible without labels.");
+        window->resize(1366, 768);
+        appearance->setProperty("scale", 100);
+        co_await until([&] { return assistant_label->isVisible() && model_label->isVisible(); });
+        expect(assistant_label->property("text") == "Assistant:" && model_label->property("text") == "Model:" &&
+            assistant_label->mapRectToScene(assistant_label->boundingRect()).right() < picker->mapToScene({}).x() &&
+            model_label->mapRectToScene(model_label->boundingRect()).right() < model_picker->mapToScene({}).x(),
+            "The wide chat header did not label the two pickers.");
+        window->resize(800, 600);
+        appearance->setProperty("scale", 150);
+        co_await until([&] { return !assistant_label->isVisible() && !model_label->isVisible(); });
+
+        const auto replacement = assistant_model.assistants().at(1).toMap().value("key").toString();
+        chat_model.selectAssistant(replacement);
+        co_await until([&] { return chat_model.chatSettings().value("assistant") == replacement; });
+        inference.hold = true;
+        chat_model.setDraft(QStringLiteral("Check selector state during a turn"));
+        chat_model.send();
+        co_await until([&] { return chat_model.generating() && !picker->isEnabled(); });
+        chat_model.stop();
+        co_await until([&] { return !chat_model.generating() && picker->isEnabled(); });
+        inference.hold = false;
+        auto *chat_pane = item("pane-chat");
+        expect(chat_pane && QMetaObject::invokeMethod(chat_pane, "editChat", Q_ARG(QString, chat_model.currentChat())),
+            "Could not open chat settings.");
+        co_await until([&] {
+            const auto manage = item("manageChatAssistants");
+            return manage && manage->isVisible();
+        });
+        auto *prompt_mode = item("chatPromptMode");
+        auto *root_prompt = item("chatRootPrompt");
+        expect(prompt_mode && root_prompt, "Chat prompt settings were unavailable.");
+        prompt_mode->setProperty("currentIndex", int(PromptMode::Replace));
+        const auto template_text = QStringLiteral("Use **literal** text in {timezone}. {unknown-preview-macro}");
+        root_prompt->setProperty("text", template_text);
+
+        click(item("previewChatPrompt"));
+        auto *chat_preview = object("chatRootPromptPreview");
+        expect(chat_preview, "Chat root prompt preview was unavailable.");
+        co_await until([&] { return chat_preview->property("opened").toBool(); });
+        auto *preview_content = chat_preview->property("contentItem").value<QQuickItem *>();
+        expect(preview_content, "The preview did not open its content.");
+        auto *expanded = find_item(*preview_content, QStringLiteral("expandedPromptText"));
+        auto *effective = find_item(*preview_content, QStringLiteral("promptTemplateText"));
+        auto *tabs = find_item(*preview_content, QStringLiteral("rootPromptPreviewTabs"));
+        expect(expanded && effective && tabs && expanded->isVisible() && !effective->isVisible() &&
+            expanded->property("readOnly").toBool() &&
+            expanded->property("text").toString().contains("**literal** text in UTC.") &&
+            !expanded->property("text").toString().contains("Unknown macro") &&
+            effective->property("text") == template_text,
+            "The chat preview mixed the prompt, original template, or warnings.");
+        tabs->setProperty("currentIndex", 1);
+        co_await until([&] { return effective->isVisible() && !expanded->isVisible(); });
+        tabs->setProperty("currentIndex", 2);
+        co_await until([&] {
+            auto *warning = find_item(*preview_content, QStringLiteral("promptPreviewWarning"));
+            auto *context = find_item(*preview_content, QStringLiteral("promptPreviewContext"));
+            return warning && warning->isVisible() && warning->property("text").toString().contains("unknown-preview-macro") &&
+                context && context->isVisible() && !effective->isVisible() && !expanded->isVisible();
+        });
+        expect(QMetaObject::invokeMethod(chat_preview, "close"), "Could not close the prompt preview.");
+        co_await until([&] { return !chat_preview->property("visible").toBool(); });
+
+        click(item("manageChatAssistants"));
+        co_await until(assistants_active);
+        click(item("previewAssistantPrompt"));
+        auto *assistant_preview = object("assistantRootPromptPreview");
+        expect(assistant_preview, "Assistant root prompt preview was unavailable.");
+        co_await until([&] { return assistant_preview->property("opened").toBool(); });
+        auto *assistant_content = assistant_preview->property("contentItem").value<QQuickItem *>();
+        expect(assistant_content, "The assistant preview did not open its content.");
+        auto *assistant_expanded = find_item(*assistant_content, QStringLiteral("expandedPromptText"));
+        expect(assistant_expanded && assistant_expanded->isVisible() &&
+            assistant_expanded->property("text") == "Profile instructions.",
+            "The assistant preview did not show the expanded prompt on its own.");
+        expect(QMetaObject::invokeMethod(assistant_preview, "close"), "Could not close the assistant prompt preview.");
+
+
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    co_await voice.shutdown();
+    co_await search_model.shutdown();
+    co_await proxy_model.shutdown();
+    co_await mcp_model.shutdown();
+    co_await approval_model.shutdown();
+    co_await chat_model.shutdown();
+    co_await assistant_model.shutdown();
+    if (failure)
+        std::rethrow_exception(failure);
+}
+
+QCoro::Task<void> run(const QTemporaryDir &directory, QString screenshots)
+{
+    const auto path = directory.filePath("profile.sqlite3");
+    expect(co_await storage::initialize_database(path), "Cannot create profile database.");
+    IEventSource events;
+    execution::Registry registry;
+    Inference inference{registry};
+    const auto models = make_model_service(path, events);
+    ProviderConfig draft;
+    draft.type = QStringLiteral("openai-compatible");
+    draft.deployment = ProviderConfig::Deployment::LocalServer;
+    draft.name = QStringLiteral("Test private model");
+    draft.endpoint = QStringLiteral("http://127.0.0.1:8080");
+    ModelConfig manual;
+    manual.manual = true;
+    manual.id.model = QStringLiteral("test-model");
+    manual.id.provider = co_await models->addProviderWithModel(draft, {}, manual);
+    const auto prompt = [] { return RootTemplate{PromptMode::Replace, QStringLiteral("Profile instructions.")}; };
+    const auto assistants = assistant::make_service(path, events, models.get(), prompt, &inference);
+    const auto conversations = chat::make_service(inference, registry, events, {}, {}, path, prompt,
+        models.get(), nullptr, {}, nullptr, assistants.get());
+    co_await conversations->restore();
+    std::exception_ptr failure;
+    try {
+        co_await backend(path, *assistants, *conversations, inference, events, manual.id);
+        co_await remembered_chat_models(path, events, *models, *assistants, *conversations, inference, manual.id);
+        co_await desktop(directory, std::move(screenshots), events, *models, *assistants, *conversations, inference);
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    co_await conversations->shutdown();
+    if (failure)
+        std::rethrow_exception(failure);
+}
+
+} // namespace
+
+int main(int argc, char **argv)
+{
+    QQuickStyle::setStyle(QStringLiteral("Fusion"));
+    QGuiApplication app{argc, argv};
+    QTemporaryDir directory;
+    try {
+        expect(directory.isValid() && argc == 2, "Missing test directory or screenshot destination.");
+        QCoro::waitFor(run(directory, QString::fromLocal8Bit(argv[1])));
+    } catch (const std::exception &error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

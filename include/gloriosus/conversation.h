@@ -1,5 +1,6 @@
 #pragma once
 
+#include "assistant.h"
 #include "content.h"
 #include "inferenceoptions.h"
 #include "prompt.h"
@@ -29,12 +30,22 @@ struct ConversationOptions {
     QString root_prompt; ///< User template, never expanded runtime text.
     PromptMode prompt_mode = PromptMode::Inherit;
     std::optional<quint64> context_tokens;
+    assistant::AssistantId assistant; ///< Unset on creation selects the profile default.
 };
 
 struct ConversationSummary {
     ConversationId id;
     ConversationOptions options;
     qint64 updated_at = 0; ///< UTC Unix milliseconds.
+    std::optional<ModelId> last_model; ///< Model resolved for the most recently accepted turn.
+
+    /** @brief Explicit choice, or the remembered model for a saved chat. */
+    [[nodiscard]] std::optional<ModelId> selectedModel() const
+    {
+        if (options.model)
+            return options.model;
+        return options.storage == StoragePolicy::Persistent ? last_model : std::nullopt;
+    }
 };
 
 /** Application metadata only. Never encoded as model context. */
@@ -67,6 +78,7 @@ struct SubmitMessage {
     std::vector<Content> content;
     std::optional<ModelId> model;
     InferenceOptions options;
+    std::optional<ModelId> fallback_model; ///< Last-used model, only when no explicit or preferred model exists.
 };
 
 } // namespace gloriosus

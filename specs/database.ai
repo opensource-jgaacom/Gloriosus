@@ -80,7 +80,7 @@ DEFER analytics dashboards, aggregate tables, price catalogs, billing reconcilia
 
 [conversation_history]
 MUST store only Persistent conversation metadata, settings, submitted prompts, and readable reply parts.
-MUST use stable chat, execution, and message IDs; store the selected provider/model as identity snapshots.
+MUST use stable chat, execution, and message IDs; store the selected provider/model as identity snapshots. Schema v12 records the last model resolved for a saved chat separately from any explicit chat model. Backfill from accounting when a matching historical turn exists.
 MUST use UTC Unix milliseconds for last update, including creation, settings changes, accepted prompts and terminal replies.
 MUST commit the prompt and pending turn before dispatch, and commit terminal outcome and ordered answer/reasoning in one transaction on completion, failure or cancellation.
 MUST treat an unfinished turn from an earlier session as interrupted; never replay it automatically.

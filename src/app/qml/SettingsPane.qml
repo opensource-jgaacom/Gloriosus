@@ -25,6 +25,7 @@ Pane {
     property bool permissionsReset: false
     property string builtInToolsMarkdown
     property bool luauAvailable: false
+    property Component assistantsPage
     property Component mcpPage
     property Component modelsPage
     property Component logViewerPage
@@ -47,12 +48,30 @@ Pane {
     signal colorModeRequested(int mode)
 
     property string section: "general"
+    readonly property AssistantsPane assistantEditor: assistantsLoader.item as AssistantsPane
+    readonly property bool sectionBusy: section === "assistants" && (assistantEditor?.catalog.busy ?? false)
+    readonly property bool needsLeaveGuard: sectionBusy ||
+        (section === "assistants" && (assistantEditor?.dirty ?? false))
+
+    function leaveSection(action: var): void {
+        if (needsLeaveGuard)
+            assistantEditor.leave(action)
+        else
+            action()
+    }
+
+    function openSection(destination: string): void {
+        if (section !== destination)
+            leaveSection(() => pane.section = destination)
+    }
+
     readonly property var sections: [
         { heading: qsTr("Preferences"), pages: [
             { id: "general", icon: "settings", name: qsTr("General") },
             { id: "network-proxy", icon: "network", name: qsTr("Network proxy") },
             { id: "inference", icon: "network", name: qsTr("Inference") },
             { id: "models", icon: "models", name: qsTr("Models") },
+            { id: "assistants", icon: "assistants", name: qsTr("Assistants") },
             { id: "appearance", icon: "appearance", name: qsTr("Appearance") },
             { id: "notifications", icon: "notifications", name: qsTr("Notifications") },
             { id: "voice", icon: "voice", name: qsTr("Voice") },
@@ -269,7 +288,8 @@ Pane {
                                         uiScale: pane.uiScale
                                         compact: pane.compactNavigation
                                         highlighted: pane.section === modelData.id
-                                        onClicked: pane.section = modelData.id
+                                        enabled: highlighted || !pane.sectionBusy
+                                        onClicked: pane.openSection(modelData.id)
                                         onActiveFocusChanged: {
                                             if (activeFocus) {
                                                 const top = group.y + y
@@ -303,6 +323,13 @@ Pane {
                 }
 
                 Loader {
+                    id: assistantsLoader
+                    anchors.fill: parent
+                    visible: pane.section === "assistants"
+                    sourceComponent: pane.assistantsPage
+                }
+
+                Loader {
                     anchors.fill: parent
                     visible: pane.section === "models"
                     sourceComponent: pane.modelsPage
@@ -332,7 +359,7 @@ Pane {
                 ScrollView {
                     id: content
                     anchors.fill: parent
-                    visible: pane.section !== "mcp" && pane.section !== "models"
+                    visible: pane.section !== "mcp" && pane.section !== "models" && pane.section !== "assistants"
                         && pane.section !== "log-viewer" && pane.section !== "hub" && pane.section !== "search"
                     contentWidth: availableWidth
                     ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
@@ -434,7 +461,7 @@ Pane {
             onSidebarWidthAdjusted: width => searchLayout.sidebarWidth = width
             onProxyRequested: id => {
                 pane.proxySearchInstance = id
-                pane.section = "network-proxy"
+                pane.openSection("network-proxy")
             }
         }
     }
@@ -782,7 +809,7 @@ Pane {
             Button {
                 Layout.columnSpan: loggingGrid.columns
                 text: qsTr("Open log viewer")
-                onClicked: pane.section = "log-viewer"
+                onClicked: pane.openSection("log-viewer")
             }
         }
     }

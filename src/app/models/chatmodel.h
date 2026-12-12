@@ -59,7 +59,8 @@ public:
     Q_INVOKABLE void selectChat(const QString &id);
     Q_INVOKABLE void selectModel(const QString &key);
     Q_INVOKABLE void saveChatSettings(const QVariantMap &values);
-    Q_INVOKABLE void previewPrompt(int mode, const QString &text);
+    Q_INVOKABLE void previewPrompt(int mode, const QString &text, const QString &assistantKey = {});
+    Q_INVOKABLE void selectAssistant(const QString &key);
     Q_INVOKABLE void send();
     Q_INVOKABLE void stop();
 
@@ -94,9 +95,10 @@ private:
     QCoro::Task<void> copy(ConversationId id);
     QCoro::Task<void> remove(ConversationId id);
     QCoro::Task<void> update(ConversationId id, QVariantMap values);
-    QCoro::Task<void> preview(ConversationId id, PromptMode mode, QString text);
-    QCoro::Task<void> updateModel(ConversationId id, ModelId model);
-    QCoro::Task<void> submit(ConversationId id, ModelId model, QString text);
+    QCoro::Task<void> preview(ConversationId id, PromptMode mode, QString text, assistant::AssistantId assistant);
+    QCoro::Task<void> updateModel(ConversationId id, std::optional<ModelId> model);
+    QCoro::Task<void> updateAssistant(ConversationId id, assistant::AssistantId assistant);
+    QCoro::Task<void> submit(ConversationId id, QString text);
     QCoro::Task<void> refresh();
     QCoro::Task<void> loadModels();
     void refreshSoon();
@@ -113,7 +115,6 @@ private:
     QVariantList chats_;
     QVariantList models_;
     QHash<QString, ModelId> model_ids_;
-    QHash<QUuid, QString> model_choices_;
     QHash<QUuid, QString> drafts_;
     ConversationId selected_;
     struct ExecutionState {

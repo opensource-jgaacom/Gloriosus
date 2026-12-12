@@ -465,16 +465,17 @@ private:
 
 } // namespace
 
-QCoro::Task<InferenceTarget> load_inference_target(QString database_path, ModelId model)
+QCoro::Task<InferenceTarget> load_inference_target(QString database_path, ModelId model, bool include_credentials)
 {
     catalog::validate(model);
-    const auto load = [model](Database &db) {
+    const auto load = [model, include_credentials](Database &db) {
+        db.execute("BEGIN", "begin inference target snapshot");
         auto provider = db.prepare(R"sql(
             SELECT p.id, p.type, p.name, p.enabled, p.deployment, p.endpoint, p.discovery_enabled,
-                   p.options, p.defaults, c.secret
+                   p.options, p.defaults, CASE WHEN ?2 THEN c.secret END
             FROM provider_config AS p LEFT JOIN provider_credential AS c ON c.provider_id = p.id
-            WHERE p.id = ? AND p.enabled = 1
-        )sql", uuid(model.provider));
+            WHERE p.id = ?1 AND p.enabled = 1
+        )sql", uuid(model.provider), int(include_credentials));
         if (!provider.next())
             throw std::invalid_argument{"The inference provider is unavailable."};
         auto selected = db.prepare(R"sql(
@@ -485,7 +486,7 @@ QCoro::Task<InferenceTarget> load_inference_target(QString database_path, ModelI
         )sql", uuid(model.provider), model.model);
         if (!selected.next())
             throw std::invalid_argument{"The inference model is unavailable."};
-        return InferenceTarget{read_provider(provider), read_record(selected), read_secret(provider)};
+        return InferenceTarget{read_provider(provider), read_record(selected), include_credentials ? read_secret(provider) : QString{}};
     };
     co_return co_await database_task(database_path, "resolve inference model", Access::Read, load);
 }

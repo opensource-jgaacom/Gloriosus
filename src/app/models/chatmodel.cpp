@@ -166,8 +166,11 @@ QString ChatModel::currentChat() const { return key(selected_); }
 
 QString ChatModel::currentModel() const
 {
-    if (const auto it = model_choices_.constFind(selected_.value); it != model_choices_.cend())
-        return *it;
+    const auto selected = chat_settings_.value("selectedModel").toString();
+    if (model_ids_.contains(selected))
+        return selected;
+    if (model_ids_.contains(last_used_model_))
+        return last_used_model_;
     return models_.isEmpty() ? QString{} : models_.first().toMap().value("key").toString();
 }
 
@@ -239,10 +242,33 @@ void ChatModel::selectChat(const QString &id)
 
 void ChatModel::selectModel(const QString &key)
 {
-    const auto model = model_ids_.constFind(key);
-    if (!shutting_down_ && !command_pending_ && !generating() && selected_.isValid() &&
-        model != model_ids_.cend() && model_choices_.value(selected_.value) != key)
+    if (shutting_down_ || command_pending_ || generating() || !selected_.isValid())
+        return;
+    if (key.isEmpty()) {
+        if (!chat_settings_.value("selectedModel").toString().isEmpty())
+            command_task_ = run(updateModel(selected_, std::nullopt));
+    } else if (const auto model = model_ids_.constFind(key); model != model_ids_.cend() &&
+        chat_settings_.value("explicitModel").toString() != key) {
         command_task_ = run(updateModel(selected_, *model));
+    }
+}
+
+void ChatModel::selectAssistant(const QString &key)
+{
+    const assistant::AssistantId assistant{QUuid{key}};
+    if (!shutting_down_ && !command_pending_ && !generating() && selected_.isValid() && assistant.isValid())
+        command_task_ = run(updateAssistant(selected_, assistant));
+}
+
+QCoro::Task<void> ChatModel::updateAssistant(ConversationId id, assistant::AssistantId assistant)
+{
+    auto options = (co_await conversations_.get(id)).summary.options;
+    if (options.assistant == assistant)
+        co_return;
+    options.assistant = assistant;
+    co_await conversations_.update(id, std::move(options));
+    if (id == selected_)
+        show(co_await conversations_.get(id));
 }
 
 void ChatModel::saveChatSettings(const QVariantMap &values)
@@ -251,31 +277,32 @@ void ChatModel::saveChatSettings(const QVariantMap &values)
         command_task_ = run(update(selected_, values));
 }
 
-void ChatModel::previewPrompt(int mode, const QString &text)
+void ChatModel::previewPrompt(int mode, const QString &text, const QString &assistant_key)
 {
     if (!shutting_down_ && !command_pending_ && selected_.isValid() && prompts_)
-        command_task_ = run(preview(selected_, static_cast<PromptMode>(mode), text));
+        command_task_ = run(preview(selected_, static_cast<PromptMode>(mode), text, assistant::AssistantId{QUuid{assistant_key}}));
 }
 
-QCoro::Task<void> ChatModel::preview(ConversationId id, PromptMode mode, QString text)
+QCoro::Task<void> ChatModel::preview(ConversationId id, PromptMode mode, QString text, assistant::AssistantId assistant)
 {
     ConversationOptions options;
     options.prompt_mode = mode;
     options.root_prompt = text;
-    const auto expanded = co_await prompts_->preview(id, std::move(options));
+    options.assistant = assistant;
+    const auto fallback = model_ids_.constFind(last_used_model_);
+    const auto expanded = co_await prompts_->preview(id, std::move(options),
+        fallback == model_ids_.cend() ? std::nullopt : std::optional{*fallback});
     if (id == selected_)
         emit promptPreviewReady(static_cast<int>(mode), text, {
             {"template", expanded.effective_template}, {"text", expanded.text},
-            {"warnings", expanded.warnings}, {"context", expanded.context}
+            {"warnings", expanded.warnings}, {"context", expanded.context}, {"assistant", key(assistant)}
         });
 }
 
 void ChatModel::send()
 {
-    const auto model = model_ids_.constFind(currentModel());
-    if (!shutting_down_ && !command_pending_ && !generating() && selected_.isValid() &&
-        model != model_ids_.cend() && !draft().trimmed().isEmpty())
-        command_task_ = run(submit(selected_, *model, draft()));
+    if (!shutting_down_ && !command_pending_ && !generating() && selected_.isValid() && !draft().trimmed().isEmpty())
+        command_task_ = run(submit(selected_, draft()));
 }
 
 void ChatModel::stop()
@@ -304,14 +331,7 @@ QCoro::Task<void> ChatModel::create(StoragePolicy storage)
 {
     ConversationOptions options;
     options.storage = storage;
-    if (!last_used_model_.isEmpty() && (loading_models_ || models_dirty_))
-        co_await loadModels();
-    if (const auto model = model_ids_.constFind(last_used_model_); model != model_ids_.cend())
-        options.model = *model;
-    const auto selected_model = options.model;
     const auto id = co_await conversations_.create(std::move(options));
-    if (selected_model)
-        model_choices_.insert(id.value, key(*selected_model));
     setChat(id);
 }
 
@@ -370,7 +390,6 @@ QCoro::Task<void> ChatModel::remove(ConversationId id)
 {
     co_await conversations_.remove(id);
     drafts_.remove(id.value);
-    model_choices_.remove(id.value);
     if (selected_ == id)
         setChat({});
 }
@@ -383,6 +402,12 @@ QCoro::Task<void> ChatModel::update(ConversationId id, QVariantMap values)
     if (name.isEmpty())
         throw std::invalid_argument{"Enter a chat name."};
     options.title = name;
+    if (values.contains("assistant")) {
+        const assistant::AssistantId assistant{QUuid{values.value("assistant").toString()}};
+        if (!assistant.isValid())
+            throw std::invalid_argument{"Select an assistant."};
+        options.assistant = assistant;
+    }
     if (values.contains("rootPrompt"))
         options.root_prompt = values.value("rootPrompt").toString();
     if (values.contains("promptMode"))
@@ -408,26 +433,27 @@ QCoro::Task<void> ChatModel::update(ConversationId id, QVariantMap values)
     emit chatSettingsSaved();
 }
 
-QCoro::Task<void> ChatModel::updateModel(ConversationId id, ModelId model)
+QCoro::Task<void> ChatModel::updateModel(ConversationId id, std::optional<ModelId> model)
 {
     auto snapshot = co_await conversations_.get(id);
     auto options = std::move(snapshot.summary.options);
     options.model = model;
-    co_await conversations_.update(id, std::move(options));
-    const auto model_key = key(model);
-    LFLOG_TRACE << "Chat selected model " << model_key.toStdString();
-    model_choices_.insert(id.value, model_key);
-    if (selected_ == id)
-        emit currentModelChanged();
+    co_await conversations_.update(id, std::move(options), !model);
+    if (id == selected_)
+        show(co_await conversations_.get(id));
 }
 
-QCoro::Task<void> ChatModel::submit(ConversationId id, ModelId model, QString text)
+QCoro::Task<void> ChatModel::submit(ConversationId id, QString text)
 {
-    SubmitMessage message{{TextContent{text}}, model, {}};
+    SubmitMessage message{{TextContent{text}}, {}, {}, {}};
+    if (const auto fallback = model_ids_.constFind(last_used_model_); fallback != model_ids_.cend())
+        message.fallback_model = *fallback;
     co_await conversations_.submit(id, std::move(message));
-    last_used_model_ = key(model);
-    model_choices_.insert(id.value, last_used_model_);
     auto snapshot = co_await conversations_.get(id);
+    if (snapshot.summary.last_model) {
+        last_used_model_ = key(*snapshot.summary.last_model);
+        emit currentModelChanged();
+    }
     // Private and temporary model use can seed new chats in this session only.
     if (profile_ && snapshot.summary.options.storage == StoragePolicy::Persistent)
         profile_->setValue(last_model_setting, last_used_model_);
@@ -460,8 +486,6 @@ QCoro::Task<void> ChatModel::refresh()
             for (const auto &chat : grouped) {
                 chats.append(QVariantMap{{"key", key(chat.id)}, {"label", chat.options.title},
                     {"section", chat.options.storage == StoragePolicy::Persistent ? tr("Saved chats") : tr("Private chats")}});
-                if (chat.options.model && !model_choices_.contains(chat.id.value))
-                    model_choices_.insert(chat.id.value, key(*chat.options.model));
                 selected_exists |= chat.id == selected_;
             }
             if (chats_ != chats) {
@@ -583,8 +607,11 @@ void ChatModel::setChat(ConversationId id)
 void ChatModel::show(Conversation snapshot)
 {
     const auto &options = snapshot.summary.options;
+    const auto selected = snapshot.summary.selectedModel();
     setChatSettings({
-        {"name", options.title}, {"rootPrompt", options.root_prompt}, {"promptMode", static_cast<int>(options.prompt_mode)},
+        {"name", options.title}, {"assistant", key(options.assistant)},
+        {"explicitModel", options.model ? key(*options.model) : QString{}},
+        {"selectedModel", selected ? key(*selected) : QString{}}, {"rootPrompt", options.root_prompt}, {"promptMode", static_cast<int>(options.prompt_mode)},
         {"httpTimeout", seconds_text(options.timeouts.http)}, {"answerTimeout", seconds_text(options.timeouts.answer)},
         {"contextTokens", number_text(options.context_tokens)},
         {"maxOutputTokens", number_text(options.defaults.max_output_tokens)},
@@ -659,8 +686,11 @@ void ChatModel::show(Conversation snapshot)
 void ChatModel::setChatSettings(QVariantMap settings)
 {
     if (settings != chat_settings_) {
+        const bool model_changed = settings.value("selectedModel") != chat_settings_.value("selectedModel");
         chat_settings_ = std::move(settings);
         emit chatSettingsChanged();
+        if (model_changed)
+            emit currentModelChanged();
     }
 }
 

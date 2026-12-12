@@ -3,6 +3,8 @@
 #include "voicemodel.h"
 #include "tools/search_sources.h"
 #include "approvalmodel.h"
+#include "assistantmodel.h"
+#include "assistant/service.h"
 #include "chatmodel.h"
 #include "conversation/conversation_service.h"
 #include "execution/execution_registry.h"
@@ -356,8 +358,9 @@ int main(int argc, char **argv)
         return RootTemplate{static_cast<PromptMode>(settings.value("prompts/rootMode", 0).toInt()),
                             settings.value("prompts/rootTemplate").toString()};
     };
+    const auto assistants = gloriosus::assistant::make_service(database_path, events, model_service.get(), profile_prompt, inference.get());
     const auto conversations = gloriosus::chat::make_service(*inference, executions, events,
-        profile_timeouts, session_log, database_path, profile_prompt, model_service.get(), &tools, web_enabled, mcp.get());
+        profile_timeouts, session_log, database_path, profile_prompt, model_service.get(), &tools, web_enabled, mcp.get(), assistants.get());
     try {
         QCoro::waitFor(conversations->restore());
     } catch (const std::exception &exception) {
@@ -365,6 +368,7 @@ int main(int argc, char **argv)
         return fail("Cannot restore conversation history. See the log for details.");
     }
     gloriosus::ChatModel chat_model{*conversations, *model_service, events, conversations.get(), &settings};
+    gloriosus::AssistantModel assistant_model{*assistants, events, *model_service};
     gloriosus::ApprovalModel approval_model{approvals, events};
     gloriosus::McpModel mcp_model{*mcp, events};
     gloriosus::ModelCatalog model_catalog{*model_service, events};
@@ -382,6 +386,7 @@ int main(int argc, char **argv)
         {"searchModel", QVariant::fromValue(&search_model)},
         {"voiceModel", QVariant::fromValue(&voice_model)},
         {"chatModel", QVariant::fromValue(&chat_model)},
+        {"assistantModel", QVariant::fromValue(&assistant_model)},
         {"approvalModel", QVariant::fromValue(&approval_model)},
         {"builtInToolsMarkdown", builtInToolsMarkdown(tools)},
         {"luauAvailable", luau_available},
@@ -399,6 +404,7 @@ int main(int argc, char **argv)
     QCoro::waitFor(mcp_model.shutdown());
     QCoro::waitFor(approval_model.shutdown());
     QCoro::waitFor(chat_model.shutdown());
+    QCoro::waitFor(assistant_model.shutdown());
     QCoro::waitFor(conversations->shutdown());
     return exit_code;
 }

@@ -13,7 +13,8 @@ public:
     virtual QCoro::Task<std::vector<ConversationSummary>> list() = 0;
     virtual QCoro::Task<Conversation> get(ConversationId id) = 0;
     virtual QCoro::Task<ConversationId> create(ConversationOptions options) = 0;
-    virtual QCoro::Task<void> update(ConversationId id, ConversationOptions options) = 0;
+    /** @brief Change settings; forget the prior turn model when returning to default selection. */
+    virtual QCoro::Task<void> update(ConversationId id, ConversationOptions options, bool forget_last_model = false) = 0;
 
     /** @brief Accept a user message and start a backend-owned execution.
      *  Subscribe to events first; execution survives changing the current view.

@@ -8,6 +8,13 @@ Pane {
     id: pane
 
     required property ChatModel chat
+    property AssistantModel assistants
+    readonly property var activeAssistant: assistants?.assistants.find(row => row.key === chat.chatSettings.assistant) ?? null
+    readonly property string selectedModel: chat.chatSettings.selectedModel ?? ""
+    readonly property bool selectedModelAvailable: chat.models.some(row => row.key === selectedModel)
+    readonly property string effectiveModel: selectedModelAvailable ? selectedModel :
+        activeAssistant?.model || chat.currentModel
+    readonly property bool effectiveModelAvailable: chat.models.some(row => row.key === effectiveModel)
     property ApprovalModel approvals
     property VoiceModel voice
     readonly property var approvalChatKeys: approvals ? approvals.requests.map(request => request.chat) : []
@@ -36,6 +43,7 @@ Pane {
     }
     signal sidebarWidthAdjusted(real width)
     signal openModelsRequested
+    signal openAssistantsRequested
 
     padding: 12 * uiScale
 
@@ -198,30 +206,99 @@ Pane {
                         onClicked: pane.openApprovals(pane.chat.currentChat)
                     }
 
-                    ComboBox {
-                        id: models
-                        objectName: "chatModelPicker"
-                        visible: count > 0 && pane.chat.currentChat.length > 0
+                    RowLayout {
+                        id: pickerRow
                         Layout.fillWidth: true
-                        Layout.minimumWidth: 0
-                        model: pane.chat.models
-                        textRole: "label"
-                        valueRole: "key"
-                        currentValue: pane.chat.currentModel
-                        enabled: count > 0 && pane.chat.currentChat.length > 0 && !pane.chat.generating && !pane.chat.commandPending
-                        displayText: {
-                            if (currentIndex >= 0)
-                                return currentText
-                            if (pane.chat.currentModel.length > 0)
-                                return qsTr("Selected model unavailable")
-                            return qsTr("Select a model")
+                        visible: pane.chat.currentChat.length > 0
+                        spacing: 6 * pane.uiScale
+
+                        readonly property real labeledPickerWidth: 150 * pane.uiScale
+                        readonly property bool showPickerLabels: chatHeader.availableWidth >=
+                            (assistantPicker.visible ? assistantLabel.implicitWidth + labeledPickerWidth + spacing : 0) +
+                            (models.visible ? modelLabel.implicitWidth + labeledPickerWidth + spacing : 0) +
+                            (assistantPicker.visible && models.visible ? spacing : 0)
+
+                        Label {
+                            id: assistantLabel
+                            objectName: "chatAssistantLabel"
+                            visible: pickerRow.showPickerLabels && assistantPicker.visible
+                            text: qsTr("Assistant:")
+                            Accessible.ignored: true
                         }
-                        Accessible.name: qsTr("Chat model")
-                        onActivated: index => pane.chat.selectModel(String(valueAt(index)))
+
+                        ComboBox {
+                            id: assistantPicker
+                            objectName: "chatAssistantPicker"
+                            visible: !!pane.assistants
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: pickerRow.showPickerLabels ? pickerRow.labeledPickerWidth : 0
+                            model: pane.assistants?.assistants ?? []
+                            textRole: "label"
+                            valueRole: "key"
+                            currentIndex: indexOfValue(pane.chat.chatSettings.assistant ?? "")
+                            displayText: pane.activeAssistant?.name ?? qsTr("Assistant")
+                            enabled: !pane.chat.generating && !pane.chat.commandPending
+                            Accessible.name: qsTr("Assistant")
+                            Accessible.description: pane.chat.generating ? qsTr("Wait for the current turn to finish.") :
+                                qsTr("Changes apply to future turns.")
+                            onActivated: index => {
+                                const selected = String(valueAt(index))
+                                currentIndex = Qt.binding(() => assistantPicker.indexOfValue(pane.chat.chatSettings.assistant ?? ""))
+                                pane.chat.selectAssistant(selected)
+                            }
+                            RoundedToolTip {
+                                uiScale: pane.uiScale
+                                visible: assistantPicker.hovered || assistantPicker.visualFocus
+                                text: pane.chat.generating ? qsTr("%1 · Wait for the current turn to finish.").arg(assistantPicker.displayText) :
+                                    assistantPicker.displayText
+                            }
+                        }
+
+                        Label {
+                            id: modelLabel
+                            objectName: "chatModelLabel"
+                            visible: pickerRow.showPickerLabels && models.visible
+                            text: qsTr("Model:")
+                            Accessible.ignored: true
+                        }
+
+                        ComboBox {
+                            id: models
+                            objectName: "chatModelPicker"
+                            visible: pane.chat.models.length > 0
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: pickerRow.showPickerLabels ? pickerRow.labeledPickerWidth : 0
+                            model: [{key: "", label: qsTr("Use assistant/application default")}].concat(pane.chat.models)
+                            textRole: "label"
+                            valueRole: "key"
+                            currentValue: pane.selectedModelAvailable ? pane.selectedModel : ""
+                            enabled: !pane.chat.generating && !pane.chat.commandPending
+                            displayText: {
+                                const effective = pane.chat.models.find(row => row.key === pane.effectiveModel)
+                                return effective?.label ?? (pane.effectiveModel.length > 0
+                                    ? qsTr("Selected model unavailable") : qsTr("Select a model"))
+                            }
+                            Accessible.name: qsTr("Chat model")
+                            onActivated: index => pane.chat.selectModel(String(valueAt(index)))
+                        }
+                    }
+
+                    RowLayout {
+                        visible: !!pane.activeAssistant?.model && !pane.selectedModelAvailable && !pane.effectiveModelAvailable
+                        Layout.fillWidth: true
+                        Label {
+                            Layout.fillWidth: true
+                            text: qsTr("The assistant’s preferred model is unavailable.")
+                            wrapMode: Text.Wrap
+                        }
+                        Button {
+                            text: qsTr("Models")
+                            onClicked: pane.openModelsRequested()
+                        }
                     }
 
                     ColumnLayout {
-                        visible: models.count === 0 && pane.chat.currentChat.length > 0
+                        visible: pane.chat.models.length === 0 && pane.chat.currentChat.length > 0
                         Layout.fillWidth: true
                         spacing: 6 * pane.uiScale
 
@@ -552,7 +629,7 @@ Pane {
                               : qsTr("Send")
                         enabled: !pane.chat.commandPending && (pane.chat.generating
                             ? !pane.chat.stopping
-                            : models.currentIndex >= 0 && pane.chat.currentChat.length > 0
+                            : pane.effectiveModelAvailable && pane.chat.currentChat.length > 0
                               && pane.chat.draft.trim().length > 0)
                         RoundedToolTip {
                             uiScale: pane.uiScale
@@ -600,6 +677,8 @@ Pane {
         id: settingsDialog
         onClosed: Qt.callLater(pane.presentCurrentApproval)
         chat: pane.chat
+        assistants: pane.assistants
+        onManageAssistants: pane.openAssistantsRequested()
         uiScale: pane.uiScale
         width: Math.min(pane.width, 520 * pane.uiScale)
         height: Math.min(pane.height, 680 * pane.uiScale)

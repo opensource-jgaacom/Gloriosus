@@ -1,4 +1,6 @@
 add_library(gloriosus-ui-models STATIC
+    assistantmodel.cpp
+    assistantmodel.h
     approvalmodel.cpp
     approvalmodel.h
     chatmodel.cpp

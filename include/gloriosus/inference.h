@@ -4,6 +4,8 @@
 #include "model.h"
 #include "inferencestatistics.h"
 
+#include <array>
+
 namespace gloriosus {
 
 /** @brief Tool declaration with provider-compatible alias in name; not permission to execute a tool. */
@@ -23,6 +25,9 @@ struct InferenceRequest {
     InferenceOptions options;
     std::vector<ProviderState> continuation; ///< Only compatible, authorized state.
     ContentPolicy input_policy; ///< Policy inherited from the included context.
+    InferenceOptions assistant_defaults; ///< Snapshotted defaults below chat and invocation.
+    std::optional<std::array<InferenceOptions, 3>> model_defaults; ///< Model, provider, and model configuration.
+    bool stateless_helper = false; ///< Single tool-free generation charged to the parent execution.
 };
 
 /** @brief Incremental output for a single invocation.

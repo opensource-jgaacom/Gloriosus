@@ -1,3 +1,4 @@
+#include "assistant/service.h"
 #include "conversation/conversation_service.h"
 #include "conversation/history.h"
 #include "storage/database_task.h"
@@ -459,7 +460,10 @@ QCoro::Task<void> check_restricted_checkpoint(const QString &path)
     chat::History history{path};
     const ConversationId id{QUuid::createUuid()};
     const MessageId reply_id{QUuid::createUuid()};
-    const ConversationSummary summary{id, {.title = "Checkpoint fixture"}};
+    IEventSource source;
+    const auto assistants = assistant::make_service(path, source, nullptr, {});
+    const auto definition = co_await assistants->resolve();
+    const ConversationSummary summary{id, {.title = "Checkpoint fixture", .assistant = definition.definition.id}};
     ConversationExecution state{.id = {QUuid::createUuid()}, .reply = reply_id};
     const Message message{{QUuid::createUuid()}, Message::Role::User, {TextContent{"Visible prompt"}}};
     co_await history.create(summary);

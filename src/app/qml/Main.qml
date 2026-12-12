@@ -13,6 +13,7 @@ ApplicationWindow {
     required property url preferencesUrl
     required property string qtVersion
     required property ChatModel chatModel
+    required property AssistantModel assistantModel
     required property ApprovalModel approvalModel
     required property LogModel logModel
     required property ModelCatalog modelCatalog
@@ -29,6 +30,25 @@ ApplicationWindow {
     readonly property bool narrow: width < 720 * uiScale
     readonly property bool compact: narrow || appearance.sidebarCollapsed
     property string route: "chat"
+
+    function navigate(destination: string, action: var): void {
+        const open = () => {
+            window.route = destination
+            if (action)
+                action()
+        }
+        if (route === "settings" && destination !== route)
+            settingsPane.leaveSection(open)
+        else
+            open()
+    }
+
+    onClosing: close => {
+        if (route === "settings" && settingsPane.needsLeaveGuard) {
+            close.accepted = false
+            settingsPane.leaveSection(() => Qt.callLater(window.close))
+        }
+    }
     readonly property var featureDestinations: [
         { route: "translate", label: qsTr("Translate"), description: qsTr("Translate text between languages. This feature is being developed.") },
         { route: "image", label: qsTr("Image"), description: qsTr("Generate images from prompts. This feature is being developed.") },
@@ -48,6 +68,7 @@ ApplicationWindow {
 
     Settings {
         id: appearance
+        objectName: "appearanceSettings"
         location: window.preferencesUrl
         category: "appearance"
         property int scale: 100
@@ -82,11 +103,18 @@ ApplicationWindow {
         property real sidebarWidth: 250
     }
 
+    Settings {
+        id: assistantsLayout
+        location: window.preferencesUrl
+        category: "assistants"
+        property real sidebarWidth: 250
+    }
+
     Action {
         id: settingsAction
         text: qsTr("Settings")
         shortcut: StandardKey.Preferences
-        onTriggered: window.route = "settings"
+        onTriggered: window.navigate("settings", null)
     }
 
     Action {
@@ -125,7 +153,7 @@ ApplicationWindow {
         id: quitAction
         text: qsTr("&Quit")
         shortcut: StandardKey.Quit
-        onTriggered: Qt.quit()
+        onTriggered: window.close()
     }
 
     menuBar: MenuBar {
@@ -176,8 +204,7 @@ ApplicationWindow {
                 onClicked: {
                     const next = window.approvalModel.nextChat()
                     if (next.length > 0) {
-                        window.route = "chat"
-                        window.chatModel.selectChat(next)
+                        window.navigate("chat", () => window.chatModel.selectChat(next))
                     }
                 }
             }
@@ -310,7 +337,8 @@ ApplicationWindow {
                                     compact: window.compact
                                     uiScale: window.uiScale
                                     highlighted: window.route === modelData.route
-                                    onClicked: window.route = modelData.route
+                                    enabled: highlighted || window.route !== "settings" || !settingsPane.sectionBusy
+                                    onClicked: window.navigate(modelData.route, null)
                                     onActiveFocusChanged: {
                                         if (activeFocus)
                                             rail.contentY = Math.max(y + height - rail.height,
@@ -334,15 +362,14 @@ ApplicationWindow {
                 enterToSend: general.enterToSend
                 objectName: "pane-chat"
                 chat: window.chatModel
+                assistants: window.assistantModel
                 voice: window.voiceModel
                 approvals: window.approvalModel
                 sidebarWidth: chatLayout.sidebarWidth
                 onSidebarWidthAdjusted: width => chatLayout.sidebarWidth = width
                 uiScale: window.uiScale
-                onOpenModelsRequested: {
-                    settingsPane.section = "models"
-                    window.route = "settings"
-                }
+                onOpenModelsRequested: window.navigate("settings", () => settingsPane.openSection("models"))
+                onOpenAssistantsRequested: window.navigate("settings", () => settingsPane.openSection("assistants"))
             }
 
             Repeater {
@@ -394,6 +421,16 @@ ApplicationWindow {
                     uiScale: window.uiScale
                     sidebarWidth: mcpLayout.sidebarWidth
                     onSidebarWidthAdjusted: width => mcpLayout.sidebarWidth = width
+                }
+
+                assistantsPage: AssistantsPane {
+                    objectName: "pane-assistants"
+                    catalog: window.assistantModel
+                    models: window.assistantModel.models
+                    uiScale: window.uiScale
+                    sidebarWidth: assistantsLayout.sidebarWidth
+                    onSidebarWidthAdjusted: width => assistantsLayout.sidebarWidth = width
+                    onOpenModelsRequested: settingsPane.openSection("models")
                 }
 
                 modelsPage: ModelsPane {

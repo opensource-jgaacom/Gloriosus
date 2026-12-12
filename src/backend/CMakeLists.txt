@@ -2,6 +2,7 @@ add_subdirectory(tools/luau)
 
 add_library(gloriosus-backend STATIC
     agent/runtime.cpp
+    assistant/service.cpp
     conversation/conversation_service.cpp
     conversation/history.cpp
     execution/execution_registry.cpp
@@ -35,5 +36,9 @@ target_compile_definitions(gloriosus-backend PRIVATE GLORIOSUS_DEFAULT_SEARCH_PR
 target_include_directories(gloriosus-backend INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(gloriosus-backend
     PUBLIC gloriosus-api logfault::logfault
-    PRIVATE SQLite::SQLite3 QCoro6::Core QCoro6::Network Qt6::Network
+    PRIVATE Qt6::Concurrent SQLite::SQLite3 QCoro6::Core QCoro6::Network Qt6::Network
+)
+
+qt_add_resources(gloriosus-backend assistant_personalities
+    PREFIX "/assistants" BASE assistant FILES assistant/personalities.json
 )

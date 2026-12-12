@@ -320,7 +320,7 @@ QCoro::Task<void> check_grants(QString path)
     expect(co_await initialize_database(path), "Could not initialize grant test storage.");
     co_await database_task(path, "create grant fixtures", Access::Write, [&](Database &db) {
         for (const auto id : {chat, other}) {
-            db.write("INSERT INTO conversations (id, title, updated_at, defaults, root_prompt) VALUES (?, 'fixture', 0, '{}', '')",
+            db.write("INSERT INTO conversations (id, title, updated_at, defaults, root_prompt, assistant_id) VALUES (?, 'fixture', 0, '{}', '', (SELECT value FROM config WHERE key='default_assistant_id'))",
                      labels(id));
         }
     });
