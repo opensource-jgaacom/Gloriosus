@@ -231,7 +231,8 @@ TranscriptionResult decode(whisper_context *context, const std::vector<float> &s
         segment.text = QString::fromUtf8(whisper_full_get_segment_text(context, i));
         if (offline) {
             LFLOG_DEBUG << "Offline Whisper segment " << i << ", start ms=" << segment.time.start.count()
-                        << ", end ms=" << segment.time.end.count();
+                        << ", end ms=" << segment.time.end.count()
+                        << ", \"" << segment.text << "\""; // TODO: REMOVE
         }
         result.transcript.segments.push_back(std::move(segment));
     }
