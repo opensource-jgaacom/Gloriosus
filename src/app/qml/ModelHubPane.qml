@@ -287,6 +287,17 @@ Pane {
         }
     }
 
+    component CopyModelAction: ActionIcon {
+        required property string modelKey
+        required property string modelName
+        property string variant: ""
+
+        objectName: "modelHubCopyModel"
+        glyph: "copy"
+        Accessible.name: qsTr("Copy %1 as Markdown").arg(modelName)
+        onClicked: pane.hub.copyModelCard(modelKey, variant)
+    }
+
     component HubTab: Basic.TabButton {
         id: hubTab
         width: Math.min(implicitWidth, tabs.availableWidth / 3)
@@ -788,6 +799,11 @@ Pane {
                                                 Accessible.name: qsTr("Open in Browser")
                                                 onClicked: pane.hub.openBrowser(resultRow.rowKey)
                                             }
+                                            CopyModelAction {
+                                                modelKey: resultRow.rowKey
+                                                modelName: resultRow.rowLabel
+                                                variant: card.variant.variant ?? ""
+                                            }
                                             Item { Layout.fillWidth: true; Layout.preferredWidth: 0 }
                                         }
                                         HubText {
@@ -993,6 +1009,11 @@ Pane {
                                         maximumLineCount: 2
                                         elide: Text.ElideRight
                                     }
+                                    CopyModelAction {
+                                        id: copyAction
+                                        modelKey: resultRow.rowKey
+                                        modelName: resultRow.rowLabel
+                                    }
                                     ActionIcon {
                                         id: deleteAction
                                         objectName: "modelHubDeleteDownload"
@@ -1033,6 +1054,7 @@ Pane {
                             RoundedToolTip {
                                 uiScale: pane.uiScale
                                 visible: libraryRow.visible && !deleteAction.hovered && !deleteAction.visualFocus
+                                    && !copyAction.hovered && !copyAction.visualFocus
                                     && (libraryRow.hovered || libraryRow.visualFocus)
                                 text: resultRow.rowLabel + "\n" + libraryRow.Accessible.description
                             }

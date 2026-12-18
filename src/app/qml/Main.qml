@@ -30,8 +30,15 @@ ApplicationWindow {
     required property string defaultInternalLevel
     required property string builtInToolsMarkdown
     property bool luauAvailable: false
-    readonly property var scales: [75, 100, 125, 150, 200]
-    readonly property int scaleIndex: scales.includes(appearance.scale) ? scales.indexOf(appearance.scale) : 1
+    readonly property int minimumScale: 75
+    readonly property int maximumScale: 200
+    readonly property int scaleStep: 5
+    readonly property int defaultScale: 100
+    readonly property var scales: Array.from(
+        { length: (maximumScale - minimumScale) / scaleStep + 1 },
+        (_, index) => minimumScale + index * scaleStep)
+    readonly property int scaleIndex: scales.indexOf(scales.includes(appearance.scale)
+        ? appearance.scale : defaultScale)
     readonly property real uiScale: scales[scaleIndex] / 100
     readonly property bool narrow: width < 720 * uiScale
     readonly property bool compact: narrow || appearance.sidebarCollapsed
@@ -185,7 +192,7 @@ ApplicationWindow {
         id: resetScale
         text: qsTr("Reset scale to 100%")
         shortcut: "Ctrl+0"
-        onTriggered: appearance.scale = 100
+        onTriggered: appearance.scale = window.defaultScale
     }
 
     Action {
@@ -328,12 +335,15 @@ ApplicationWindow {
 
         WheelHandler {
             acceptedModifiers: Qt.ControlModifier
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
             target: null
 
             property int remainder: 0
 
             onWheel: function(event) {
-                remainder += event.angleDelta.y
+                // One wheel detent is 120 angle units. Pixel-only gestures
+                // accumulate one zoom step per 40 pixels of vertical scroll.
+                remainder += event.angleDelta.y !== 0 ? event.angleDelta.y : event.pixelDelta.y * 3
                 const steps = Math.trunc(remainder / 120)
                 remainder -= steps * 120
                 if (steps !== 0) {

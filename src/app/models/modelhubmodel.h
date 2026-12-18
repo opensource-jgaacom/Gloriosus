@@ -84,6 +84,7 @@ public:
     Q_INVOKABLE void loadMore();
     Q_INVOKABLE void preview(const QString &entry, bool wanted);
     Q_INVOKABLE void openBrowser(const QString &entry);
+    Q_INVOKABLE void copyModelCard(const QString &entry, const QString &variant);
     Q_INVOKABLE void followPackage(const QString &entry, const QString &variant);
     Q_INVOKABLE void select(const QString &key);
     Q_INVOKABLE void selectVariant(const QString &key);
@@ -160,6 +161,7 @@ private:
     QVariantMap card(const RepositoryModel &row) const;
     QVariantMap packageAction(const ModelPackage &package) const;
     QUrl page(const QString &entry) const;
+    QUrl packagePage(const RepositoryModelId &model) const;
     Launcher launcher_;
     QVariantMap filters_{{"rules", defaultRules()}, {"format", defaultFormat()}};
     QHash<QString, Preview> previews_;

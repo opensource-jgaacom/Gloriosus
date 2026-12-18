@@ -689,7 +689,8 @@ bool TranscriptStore::saveRecognition(const QString &id, qint64 samples, qint64 
                 Sql(s.db, "DELETE FROM transcript_range WHERE session=?").arg(id).row();
                 Sql(s.db, "INSERT INTO transcript_range VALUES(?,?,?,?,?)").arg(id).arg(samples).arg(revision)
                     .arg(text.language).arg(json).row();
-                Sql(s.db, "UPDATE transcript_session SET completed=?, settings=?, language=? WHERE id=?")
+                Sql(s.db, "DELETE FROM transcript_format WHERE session=?").arg(id).row();
+                Sql(s.db, "UPDATE transcript_session SET completed=?, settings=?, language=?, edited=NULL WHERE id=?")
                     .arg(samples).arg(settings).arg(text.language).arg(id).row();
             }, stop))
             return false;
@@ -703,6 +704,10 @@ bool TranscriptStore::saveRecognition(const QString &id, qint64 samples, qint64 
         data.raw = std::move(raw);
         entry.recognition = std::move(text);
     }
+    entry.formatting_key.clear();
+    entry.formatting.clear();
+    data.edited.clear();
+    data.has_edit = false;
     data.completed = samples;
     data.settings = settings;
     data.language = language;

@@ -100,7 +100,9 @@ void storeAndCapture(const QString &database, const QString &directory, const QS
     check(store.saveRecognition(saved, recorded.samples, recorded.revision, QStringLiteral("config"), reply),
         "save complete recognition");
     store.edit(saved, QStringLiteral("Edited text."));
-    store.formatCheckpoint(saved, QStringLiteral("key"), 0, QStringLiteral("Original text."), false);
+    const auto format_options = QStringLiteral("fixture");
+    store.formatCheckpoint(saved, store.formatting(saved, format_options).key, 0,
+        QStringLiteral("Original text."), false);
 
     const auto active_segment = QDir(directory).filePath(QStringLiteral("saved/") + saved + QStringLiteral("/1.pcm"));
     {
@@ -124,18 +126,20 @@ void storeAndCapture(const QString &database, const QString &directory, const QS
     const auto cancelled_path = export_path + QStringLiteral(".cancelled");
     store.exportAudio(saved, cancelled_path, cancelled.get_token());
     check(!QFile::exists(cancelled_path), "cancelled export does not leave a user-visible output");
-    reply.segments.front().text = QStringLiteral("replacement text");
     check(!store.saveRecognition(saved, recovered.samples, recovered.revision, QStringLiteral("rerun"), reply,
-              cancelled.get_token()) && store.session(saved).raw == QStringLiteral("original text"),
+              cancelled.get_token()) && store.session(saved).edited == recovered.edited &&
+            store.formatting(saved, format_options).completed.size() == 1,
         "cancelled recognition preserves the previous result");
     check(store.saveRecognition(saved, recovered.samples, recovered.revision, QStringLiteral("rerun"), reply),
         "replace recognition after audio recovery");
     const auto replaced = store.session(saved);
-    check(replaced.completed == recovered.samples && replaced.raw == QStringLiteral("replacement text") &&
-        replaced.edited == recovered.edited, "successful rerun replaces the entire raw transcript and preserves edits");
+    check(replaced.completed == recovered.samples && replaced.settings == QStringLiteral("rerun") &&
+        !replaced.has_edit && replaced.edited.isEmpty() && store.formatting(saved, format_options).completed.isEmpty(),
+        "successful rerun clears previous edits and formatting checkpoints even with identical text");
+    store.edit(saved, QStringLiteral("New edit."));
     store.archive(saved, false);
     check(store.session(saved).archived && store.session(saved).samples == 0 &&
-        store.session(saved).raw == QStringLiteral("replacement text") && store.session(saved).has_edit,
+        store.session(saved).raw == QStringLiteral("original text") && store.session(saved).has_edit,
         "archive keeps original and edited text");
     store.remove(saved);
     check(store.sessions().empty() && QFile::exists(export_path), "deletion leaves explicit exports alone");

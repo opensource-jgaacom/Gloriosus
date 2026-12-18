@@ -5,8 +5,10 @@
 #include <gloriosus/logging.h>
 
 #include <QJsonArray>
+#include <QClipboard>
 #include <QCryptographicHash>
 #include <QDesktopServices>
+#include <QGuiApplication>
 #include <QRegularExpression>
 #include <QTextDocument>
 #include <cmath>
@@ -164,6 +166,36 @@ QString plain(const QString &description)
     QTextDocument document;
     document.setMarkdown(description, QTextDocument::MarkdownFeatures{QTextDocument::MarkdownDialectGitHub} | QTextDocument::MarkdownNoHTML);
     return document.toPlainText().trimmed();
+}
+
+QString markdown_text(const QString &text)
+{
+    const auto single_line = text.simplified();
+    QString escaped;
+    escaped.reserve(single_line.size());
+    for (const auto character : single_line) {
+        if (QStringView(u"\\`*_{}[]<>#|~&").contains(character))
+            escaped += u'\\';
+        escaped += character;
+    }
+    return escaped;
+}
+
+QUrl validated_model_page(const QString &entry, const QString &host, const QUrl &url)
+{
+    static const QRegularExpression id{QStringLiteral(
+        R"(\A[A-Za-z0-9_][A-Za-z0-9._-]{0,95}(?:/[A-Za-z0-9_][A-Za-z0-9._-]{0,95})?\z)")};
+    if (host.isEmpty() || entry.startsWith("api/") || !id.match(entry).hasMatch() ||
+        entry.contains("..") || entry.contains("--") || entry.endsWith(".git"))
+        return {};
+    for (const auto &part : entry.split(u'/'))
+        if (part.endsWith(u'.') || part.endsWith(u'-'))
+            return {};
+    if (!url.isValid() || url.scheme() != "https" || url.host() != host ||
+        url.authority() != host || url.hasQuery() || url.hasFragment() ||
+        url.path(QUrl::FullyEncoded) != "/" + entry)
+        return {};
+    return url;
 }
 
 QStringList metrics(const RepositoryModel &model)
@@ -1503,19 +1535,25 @@ QUrl ModelHubModel::page(const QString &entry) const
     const auto row = std::ranges::find_if(results_, [&](const auto &item) { return item.id.entry == entry; });
     if (!repo || repo->web_host.isEmpty() || row == results_.end() || row->id.repository != repo->id || !row->web_page)
         return {};
-    static const QRegularExpression id{QStringLiteral(
-        R"(\A[A-Za-z0-9_][A-Za-z0-9._-]{0,95}(?:/[A-Za-z0-9_][A-Za-z0-9._-]{0,95})?\z)")};
-    if (entry.startsWith("api/") || !id.match(entry).hasMatch() || entry.contains("..") || entry.contains("--") || entry.endsWith(".git"))
+    return validated_model_page(entry, repo->web_host, *row->web_page);
+}
+
+QUrl ModelHubModel::packagePage(const RepositoryModelId &model) const
+{
+    const auto repo = std::ranges::find(repositories_, model.repository, &ModelRepositoryInfo::id);
+    if (repo == repositories_.end() || repo->web_host.isEmpty())
         return {};
-    const auto &url = *row->web_page;
-    for (const auto &part : entry.split(u'/'))
-        if (part.endsWith(u'.') || part.endsWith(u'-'))
-            return {};
-    if (!url.isValid() || url.scheme() != "https" || url.host() != repo->web_host ||
-        url.authority() != repo->web_host || url.hasQuery() || url.hasFragment() ||
-        url.path(QUrl::FullyEncoded) != "/" + entry)
+    const auto result = std::ranges::find(results_, model, &RepositoryModel::id);
+    if (result != results_.end() && result->web_page)
+        return validated_model_page(model.entry, repo->web_host, *result->web_page);
+    if (repo->web_host != "huggingface.co")
         return {};
-    return url;
+    // Managed package records retain the repository identity and entry ID.
+    QUrl url;
+    url.setScheme("https");
+    url.setHost(repo->web_host);
+    url.setPath("/" + model.entry);
+    return validated_model_page(model.entry, repo->web_host, url);
 }
 
 void ModelHubModel::openBrowser(const QString &entry)
@@ -1524,6 +1562,85 @@ void ModelHubModel::openBrowser(const QString &entry)
     const auto url = page(entry);
     if (tab_ == Discover && active_ && !url.isEmpty())
         setError(launcher_(url) ? QString{} : tr("Could not open the model page in your browser."));
+}
+
+void ModelHubModel::copyModelCard(const QString &entry, const QString &variant)
+{
+    QString name;
+    QString description;
+    QUrl webpage;
+    QStringList fields;
+    const auto field = [&](const QString &label, const QString &value) {
+        if (!value.trimmed().isEmpty())
+            fields << QStringLiteral("- **%1:** %2").arg(label, markdown_text(value));
+    };
+    const auto packageFields = [&](const ModelPackageLayout &layout) {
+        field(tr("Format"), layout.format.toUpper());
+        field(tr("Quantization"), layout.quantization);
+        if (const auto size = total(layout))
+            field(tr("Size"), bytes(*size));
+    };
+
+    if (tab_ == Discover) {
+        const auto model = std::ranges::find(results_, entry, [](const auto &row) { return row.id.entry; });
+        if (model == results_.end())
+            return;
+        const auto preview = previews_.constFind(entry);
+        const auto *details = preview != previews_.cend() && preview->details ? &*preview->details : nullptr;
+        const auto &metadata = details ? details->model : *model;
+        name = model->name.isEmpty() ? entry : model->name;
+        description = plain(metadata.description.isEmpty() ? model->description : metadata.description);
+        webpage = page(entry);
+        field(tr("Model ID"), entry);
+        field(tr("Publisher"), metadata.publisher.isEmpty() ? model->publisher : metadata.publisher);
+        if (metadata.total_parameters)
+            field(tr("Parameters"), QLocale().toString(*metadata.total_parameters));
+        if (metadata.active_parameters)
+            field(tr("Active parameters"), QLocale().toString(*metadata.active_parameters));
+        for (const auto &claim : claims(metadata))
+            fields << "- " + markdown_text(claim);
+        if (details) {
+            const auto package = std::ranges::find(details->packages, variant,
+                [](const auto &item) { return item.id.variant; });
+            if (package != details->packages.end()) {
+                field(tr("Variant"), variant);
+                packageFields(package->layout);
+            }
+        }
+    } else if (tab_ == Installed) {
+        const auto model = std::ranges::find(installed_, InstalledPackageId{QUuid{entry}}, &InstalledModelPackage::id);
+        if (model == installed_.end())
+            return;
+        name = model->name;
+        if (model->source) {
+            webpage = packagePage(model->source->model);
+            field(tr("Model ID"), model->source->model.entry);
+            field(tr("Variant"), model->source->variant);
+            field(tr("Revision"), model->source->revision);
+        }
+        packageFields(model->layout);
+        field(tr("Status"), model->available ? tr("Installed") : tr("Files unavailable"));
+    } else {
+        const auto job = std::ranges::find(downloads_, ModelDownloadId{QUuid{entry}}, &ModelDownloadStatus::id);
+        if (job == downloads_.end())
+            return;
+        name = job->package.model.entry;
+        webpage = packagePage(job->package.model);
+        field(tr("Variant"), job->package.variant);
+        field(tr("Revision"), job->package.revision);
+        field(tr("Status"), state_name(job->state));
+        if (job->bytes_total)
+            field(tr("Size"), bytes(*job->bytes_total));
+    }
+
+    if (!webpage.isEmpty())
+        fields << QStringLiteral("- **%1:** <%2>").arg(tr("Webpage"), webpage.toString(QUrl::FullyEncoded));
+    QString markdown = "# " + markdown_text(name) + "\n";
+    if (!description.isEmpty())
+        markdown += "\n" + markdown_text(description) + "\n";
+    if (!fields.isEmpty())
+        markdown += "\n" + fields.join(u'\n') + "\n";
+    QGuiApplication::clipboard()->setText(markdown);
 }
 
 void ModelHubModel::resetPreviews(bool clear)

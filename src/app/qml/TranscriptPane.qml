@@ -682,16 +682,32 @@ Pane {
                         Component.onCompleted: currentIndex = indexOfValue(pane.voice?.defaultLanguage ?? "")
                     }
                     Button {
+                        id: transcribeButton
+                        hoverEnabled: true
                         text: qsTr("Transcribe")
                         enabled: pane.selected && (pane.hasAudio || pane.capturing) && !pane.transcript.archived &&
                                  !pane.transcript.busy && !pane.transcript.requesting && !pane.dirty && pane.voice.enabled && pane.voice.modelInstalled
                         onClicked: pane.transcript.transcribe(language.currentValue ?? "", false)
+
+                        RoundedToolTip {
+                            uiScale: pane.uiScale
+                            visible: transcribeButton.hovered || transcribeButton.visualFocus
+                            text: qsTr("Processes the full recording when audio or recognition settings have changed, or when there is no current transcript. A successful run clears previous edits and cleanup.")
+                        }
                     }
                     Button {
+                        id: rerunButton
+                        hoverEnabled: true
                         text: qsTr("Full rerun")
                         visible: (pane.transcript?.raw.length ?? 0) > 0
                         enabled: pane.idle && pane.hasAudio && !pane.dirty && pane.voice.enabled && pane.voice.modelInstalled
                         onClicked: pane.transcript.transcribe(language.currentValue ?? "", true)
+
+                        RoundedToolTip {
+                            uiScale: pane.uiScale
+                            visible: rerunButton.hovered || rerunButton.visualFocus
+                            text: qsTr("Processes the full recording again even when the audio and settings are unchanged. A successful run clears previous edits and cleanup.")
+                        }
                     }
                     Button {
                         text: qsTr("Cancel")

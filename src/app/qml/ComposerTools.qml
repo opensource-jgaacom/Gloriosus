@@ -34,6 +34,35 @@ RowLayout {
     readonly property bool offersEffort: (effort.schema?.enum?.length ?? 0) > 0
     spacing: 2 * uiScale
 
+    component RadioMenuItem: MenuItem {
+        id: choice
+
+        checkable: true
+        autoExclusive: true
+        Accessible.role: Accessible.RadioButton
+
+        indicator: Rectangle {
+            id: radioIndicator
+
+            x: choice.mirrored ? choice.width - width - choice.rightPadding : choice.leftPadding
+            y: choice.topPadding + (choice.availableHeight - height) / 2
+            implicitWidth: 14 * tools.uiScale
+            implicitHeight: implicitWidth
+            radius: width / 2
+            color: "transparent"
+            border.color: choice.highlighted || choice.down ? choice.palette.highlightedText : choice.palette.text
+
+            Rectangle {
+                anchors.centerIn: parent
+                width: radioIndicator.width / 2
+                height: width
+                radius: width / 2
+                color: radioIndicator.border.color
+                visible: choice.checked
+            }
+        }
+    }
+
     function webLabel(mask: int): string {
         if (mask === 3)
             return qsTr("Search and fetch")
@@ -187,11 +216,10 @@ RowLayout {
                 ? [{value: -1, label: qsTr("Assistant default (%1)").arg(ContextPolicies.label(tools.assistantPolicy))}]
                     .concat(ContextPolicies.choices)
                 : []
-            MenuItem {
+            RadioMenuItem {
                 required property var modelData
                 objectName: "chatContextPolicyChoice" + modelData.value
                 text: modelData.label
-                checkable: true
                 checked: tools.policyOverride === modelData.value
                 enabled: tools.idle && tools.chat.currentChat.length > 0
                 onTriggered: tools.chat.setContextPolicy(modelData.value)
@@ -344,10 +372,9 @@ RowLayout {
         title: qsTr("Web access options")
         Repeater {
             model: [1, 2, 3]
-            MenuItem {
+            RadioMenuItem {
                 required property int modelData
                 text: tools.webLabel(modelData)
-                checkable: true
                 checked: tools.subset === modelData
                 enabled: (tools.availableTools & modelData) === modelData && !tools.chat.commandPending
                 onTriggered: tools.chat.setComposerTool(3, modelData)
@@ -358,19 +385,17 @@ RowLayout {
     Menu {
         id: effortMenu
         title: qsTr("Reasoning effort")
-        MenuItem {
+        RadioMenuItem {
             text: tools.effort.inherited
                 ? qsTr("Default (%1)").arg(tools.effortLabel(tools.effort.inherited)) : qsTr("Default")
-            checkable: true
             checked: !tools.effort.value
             onTriggered: tools.chat.setComposerParameter(tools.effort.key, null)
         }
         Repeater {
             model: tools.effort.schema?.enum ?? []
-            MenuItem {
+            RadioMenuItem {
                 required property string modelData
                 text: tools.effortLabel(modelData)
-                checkable: true
                 checked: tools.effort.value === modelData
                 onTriggered: tools.chat.setComposerParameter(tools.effort.key, modelData)
             }

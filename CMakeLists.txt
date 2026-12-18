@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Gloriosus VERSION 0.1.0 LANGUAGES CXX)
+project(Gloriosus VERSION 0.2.0 LANGUAGES CXX)
 
 set(GLORIOSUS_DEFAULT_SEARCH_PROVIDER "duckduckgo" CACHE STRING "Default web search provider for new profiles")
 set(gloriosus_search_providers duckduckgo searxng wikipedia brave cloudflare exa)
