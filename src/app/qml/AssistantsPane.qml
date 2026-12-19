@@ -2,7 +2,6 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Controls
-import QtQuick.Dialogs
 import QtQuick.Layouts
 
 Pane {
@@ -630,17 +629,17 @@ Pane {
         uiScale: pane.uiScale
     }
 
-    FileDialog {
+    DesktopFilePicker {
         id: importDialog
         title: qsTr("Import definition")
         nameFilters: [qsTr("JSON definitions (*.json)")]
         onAccepted: pane.catalog.importFile(pane.personalityTab, selectedFile)
     }
 
-    FileDialog {
+    DesktopFilePicker {
         id: exportDialog
         title: qsTr("Export definition")
-        fileMode: FileDialog.SaveFile
+        save: true
         defaultSuffix: "json"
         nameFilters: [qsTr("JSON definitions (*.json)")]
         onAccepted: pane.catalog.exportFile(pane.personalityTab, pane.selectedKey, selectedFile)

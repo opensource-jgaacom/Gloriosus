@@ -361,6 +361,24 @@ The planned Transcript workspace reuses the Dictation route. Capture writes to s
 
 The Translate workspace reuses the recording dialog and submits one generation to the private model selected in Settings → Translate. Each request contains the translation instruction and the current source text or media. It has no chat history, assistant settings, tools or provider continuation. The profile stores the model and language preferences. Source text, translations and clipboard images remain in memory. Dropped files and clipboard images both use the existing attachment authorization and transport checks. Clipboard images use a bounded in-memory PNG reference.
 
+### Image generation
+
+The Image pane submits a memory-only, local text-to-image execution. The
+backend resolves installed package component roles, validates the requested
+dimensions and device, and runs an in-process image provider on a dedicated
+worker. The first provider uses the stable-diffusion.cpp C API and the existing
+GGML registry. It retains one model context and shares model-load admission
+with Embedded llama. The provider owns its file allowlist and uses current
+memory budgets for allocation planning. The Models Hub fit adapter reports
+known component sizes and leaves peak memory unknown.
+
+The pane observes the latest bounded progress and preview snapshot. Cancellation
+goes through the execution registry, and the worker joins before the job
+completes or the model context is released. The completed image stays in memory
+until the next run or shutdown. An explicit local export scales from that image
+and encodes on a worker via a Qt image writer. The feature adds no model calls,
+file access or tools to MCP.
+
 ### Transcript
 
 Transcript uses the existing Dictation route for long recordings and offline transcription. The profile shares a microphone lease between the workspace and short dictation. The Qt stream issues bounded reads and hands Transcript buffers to a serialized worker. The worker normalizes to 16 kHz mono PCM16, gates speech, and commits retained audio before notifying the optional live sink. An interruption stops capture until the user restarts it. Listening works without Whisper recognition weights. Skip silence uses incremental Silero when `ggml-silero-v5.1.2.bin` is installed in the profile’s Whisper directory. It uses a low-level gate when the Silero weights are unavailable. Users can disable gating.
@@ -403,7 +421,7 @@ graph TD
     T --> M
 ```
 
-A model with image-only vision may receive selected frames plus transcript; a native video-capable model may receive a low-resolution video. Preserve provenance and timestamps. Do not silently replace native video input with a lossy substitute without surfacing the adaptation. Ensure all derived data follows the original privacy policy. Future speech synthesis, native audio output, image generation, video generation and real-time duplex sessions use the same content and event foundations.
+A model with image-only vision may receive selected frames plus transcript; a native video-capable model may receive a low-resolution video. Preserve provenance and timestamps. Do not silently replace native video input with a lossy substitute without surfacing the adaptation. Ensure all derived data follows the original privacy policy. Future speech synthesis, native audio output, video generation and real-time duplex sessions use the same content and event foundations.
 
 ## 6. Agent runtime and tools
 
@@ -631,7 +649,7 @@ Respect current source/build conventions during migration. The existing `agents.
 
 Security, privacy, validation and tests are part of every milestone, not a final phase. The order is a working plan, not a requirement to build unused infrastructure first.
 
-Defer gRPC transport, distributed synchronization, automatic node scheduling, general plugin infrastructure, workflow languages, persistent autonomous agents, advanced knowledge bases, image/video generation adapters and real-time duplex voice sessions until there is a concrete implementation need. The initial data representation must not preclude these capabilities.
+Defer gRPC transport, distributed synchronization, automatic node scheduling, general plugin infrastructure, workflow languages, persistent autonomous agents, advanced knowledge bases, additional image and video generation adapters and real-time duplex voice sessions until there is a concrete implementation need. The initial data representation must not preclude these capabilities.
 
 ## 11. Distributed evolution
 

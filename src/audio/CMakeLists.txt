@@ -68,7 +68,7 @@ add_library(gloriosus-audio STATIC
 target_include_directories(gloriosus-audio PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(gloriosus-audio
     PUBLIC gloriosus-api Qt6::Multimedia gloriosus-model-artifact
-    PRIVATE SQLite::SQLite3 Qt6::Concurrent QCoro6::Core whisper logfault::logfault
+    PRIVATE SQLite3::SQLite3 Qt6::Concurrent QCoro6::Core whisper logfault::logfault
 )
 
 if(GLORIOSUS_LOCAL_LLAMA)

@@ -21,7 +21,7 @@ set_tests_properties(themes PROPERTIES
 )
 
 qt_add_executable(storage_test storage_test.cpp)
-target_link_libraries(storage_test PRIVATE gloriosus-backend SQLite::SQLite3)
+target_link_libraries(storage_test PRIVATE gloriosus-backend SQLite3::SQLite3)
 add_test(NAME storage COMMAND storage_test)
 set_tests_properties(storage PROPERTIES TIMEOUT 15)
 
@@ -66,7 +66,7 @@ set_tests_properties(conversation PROPERTIES
 )
 
 qt_add_executable(tools_test tools_test.cpp)
-target_link_libraries(tools_test PRIVATE gloriosus-backend QCoro6::Core SQLite::SQLite3 Qt6::Network)
+target_link_libraries(tools_test PRIVATE gloriosus-backend QCoro6::Core SQLite3::SQLite3 Qt6::Network)
 if(TARGET gloriosus-luau-worker)
     add_dependencies(tools_test gloriosus-luau-worker)
     add_test(NAME tools COMMAND tools_test "$<TARGET_FILE:gloriosus-luau-worker>")
@@ -97,7 +97,7 @@ add_test(NAME model_repository COMMAND model_repository_test)
 set_tests_properties(model_repository PROPERTIES TIMEOUT 15)
 
 qt_add_executable(model_download_test model_download_test.cpp)
-target_link_libraries(model_download_test PRIVATE gloriosus-backend SQLite::SQLite3 Qt6::Network QCoro6::Core)
+target_link_libraries(model_download_test PRIVATE gloriosus-backend SQLite3::SQLite3 Qt6::Network QCoro6::Core)
 add_test(NAME model_download COMMAND model_download_test)
 set_tests_properties(model_download PROPERTIES TIMEOUT 45)
 
@@ -114,14 +114,14 @@ add_test(NAME audio COMMAND audio_test)
 set_tests_properties(audio PROPERTIES TIMEOUT 20)
 
 qt_add_executable(transcript_test transcript_test.cpp)
-target_link_libraries(transcript_test PRIVATE gloriosus-audio gloriosus-backend QCoro6::Core SQLite::SQLite3)
+target_link_libraries(transcript_test PRIVATE gloriosus-audio gloriosus-backend QCoro6::Core SQLite3::SQLite3)
 add_test(NAME transcript COMMAND transcript_test)
 set_tests_properties(transcript PROPERTIES TIMEOUT 60)
 
 qt_add_executable(assistant_test assistant_test.cpp)
 target_include_directories(assistant_test PRIVATE "${PROJECT_SOURCE_DIR}/src/app")
 target_link_libraries(assistant_test PRIVATE gloriosus-backend gloriosus-ui gloriosus-uiplugin
-    SQLite::SQLite3 QCoro6::Core Qt6::Quick Qt6::QuickControls2 Qt6::Network)
+    SQLite3::SQLite3 QCoro6::Core Qt6::Quick Qt6::QuickControls2 Qt6::Network)
 add_test(NAME assistants COMMAND assistant_test "${CMAKE_CURRENT_BINARY_DIR}/assistant-screenshots")
 set_tests_properties(assistants PROPERTIES
     TIMEOUT 25

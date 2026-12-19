@@ -1,4 +1,5 @@
 #include "hugging_face_metadata.h"
+#include "../image/package.h"
 
 #include <QJsonArray>
 #include <QRegularExpression>
@@ -497,6 +498,58 @@ QString remote_pipeline(const std::vector<ModelCapabilityFilter> &capabilities)
     return {};
 }
 
+static bool text_to_image(const RepositoryModel &model)
+{
+    return std::ranges::any_of(model.advertised_operations, [](const auto &operation) {
+        return operation.operation == Operation::Generate &&
+            std::ranges::any_of(operation.combinations, [](const auto &mode) {
+                return mode.requiredInput == std::vector{Modality::Text} &&
+                    std::ranges::find(mode.output, Modality::Image) != mode.output.end();
+            });
+    });
+}
+
+static QString image_family(const QJsonObject &metadata, const RepositoryModelId &id)
+{
+    auto name = id.entry.toLower();
+    const auto base = metadata.value("cardData").toObject().value("base_model");
+    name += u' ' + base.toString().toLower();
+    for (const auto value : base.toArray())
+        name += u' ' + value.toString().toLower();
+    for (const auto &tag : tags(metadata)) {
+        if (tag.startsWith(u"base_model:"))
+            name += u' ' + tag.toLower();
+    }
+    if (name.contains(u"refiner") || name.contains(u"inpaint") || name.contains(u"kontext") ||
+        name.contains(u"controlnet") || name.contains(u"lora"))
+        return "image-unsupported";
+    if (name.contains(u"flux.1-schnell") || name.contains(u"flux1-schnell"))
+        return "image-flux-schnell";
+    if (name.contains(u"flux.1-dev") || name.contains(u"flux1-dev"))
+        return "image-flux-dev";
+    if (name.contains(u"sdxl") || name.contains(u"stable-diffusion-xl") || name.contains(u"sd_xl"))
+        return "image-sdxl";
+    if (name.contains(u"stable-diffusion-v1") || name.contains(u"stable-diffusion-1") ||
+        name.contains(u"sd-v1") || name.contains(u"sd1.5"))
+        return "image-sd1";
+    if (name.contains(u"stable-diffusion-2") || name.contains(u"stable-diffusion-v2") ||
+        name.contains(u"sd-v2"))
+        return "image-sd2";
+    return "image-unsupported";
+}
+
+static QString image_component(const QString &path)
+{
+    const auto name = path.section(u'/', -1, -1);
+    if (name.startsWith(u"clip_l") || name.startsWith(u"clip-l"))
+        return "clip-l";
+    if (name.startsWith(u"t5xxl") || name.startsWith(u"t5-xxl"))
+        return "t5-xxl";
+    if (name == u"ae.gguf" || name == u"ae.safetensors" || name.startsWith(u"vae."))
+        return "vae";
+    return {};
+}
+
 ListingDetails read_details(const QJsonObject &object, const RepositoryModelId &id,
     const QString &expected_revision)
 {
@@ -523,6 +576,9 @@ ListingDetails read_details(const QJsonObject &object, const RepositoryModelId &
     static const QRegularExpression sha256{QStringLiteral("^[0-9a-fA-F]{64}$")};
     static const QRegularExpression sha1{QStringLiteral("^[0-9a-fA-F]{40}$")};
     QMap<QString, WeightFiles> weights;
+    const auto image_arch = text_to_image(details.model) ? image_family(object, id) : QString{};
+    std::vector<ModelPackageFile> image_weights;
+    std::vector<ModelPackageFile> image_components;
     QSet<QString> seen;
     std::vector<Projector> projectors;
     const auto library = object.value("library_name").toString();
@@ -546,7 +602,7 @@ ListingDetails read_details(const QJsonObject &object, const RepositoryModelId &
             details.other_format_files.push_back({QStringLiteral("repository file"), path, bytes});
             continue;
         }
-        if (format != "gguf" || library == "diffusers") {
+        if (image_arch.isEmpty() && (format != "gguf" || library == "diffusers")) {
             details.other_format_files.push_back({format, path, bytes});
             continue;
         }
@@ -565,6 +621,24 @@ ListingDetails read_details(const QJsonObject &object, const RepositoryModelId &
         }
 
         const auto stem = path.chopped(5);
+        if (!image_arch.isEmpty()) {
+            if ((format != u"gguf" && format != u"safetensors") || !bytes ||
+                malformed_shard.match(stem).hasMatch()) {
+                details.other_format_files.push_back({format, path, bytes});
+                continue;
+            }
+            const auto role = image_component(lower);
+            if (!role.isEmpty()) {
+                image_components.push_back({path, role, bytes});
+            } else if (!path.contains(u'/') && !auxiliary.match(stem).hasMatch() &&
+                !lower.contains(u"refiner") && !lower.contains(u"inpaint") &&
+                !lower.startsWith(u"diffusion_pytorch_model")) {
+                image_weights.push_back({path, image_generation::is_flux(image_arch) ? "denoiser" : "weights", bytes});
+            } else {
+                details.other_format_files.push_back({format, path, bytes});
+            }
+            continue;
+        }
         const auto dir = directory(stem);
         const auto projector = projector_family(stem.mid(dir.size()));
         if (projector) {
@@ -591,6 +665,27 @@ ListingDetails read_details(const QJsonObject &object, const RepositoryModelId &
         }
         group.count = total;
         group.parts.insert(index, {path, "weights", bytes});
+    }
+
+    for (const auto &weights_file : image_weights) {
+        const auto stem = weights_file.relative_path.section(u'.', 0, -2);
+        ModelPackage package{{id, details.revision, weights_file.relative_path}, stem,
+            {file_format(weights_file.relative_path.toLower()), image_arch, quantization(stem), {weights_file}}};
+        if (image_generation::is_flux(image_arch)) {
+            for (const auto &role : image_generation::flux_components) {
+                if (role == u"denoiser")
+                    continue;
+                // Multiple variants of a component require an explicit choice in
+                // the repository manifest. Never silently mix arbitrary encoders.
+                if (std::ranges::count(image_components, role, &ModelPackageFile::role) == 1) {
+                    const auto component = std::ranges::find(image_components, role, &ModelPackageFile::role);
+                    package.layout.files.push_back(*component);
+                } else {
+                    package.layout.runtime_requirement = ModelPackageLayout::RuntimeRequirement::Unresolved;
+                }
+            }
+        }
+        details.packages.push_back(std::move(package));
     }
 
     QMap<QString, QSet<QString>> families;

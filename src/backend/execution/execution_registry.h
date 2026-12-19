@@ -16,7 +16,7 @@
 
 namespace gloriosus::execution {
 
-enum class Purpose { Chat, Helper };
+enum class Purpose { Chat, Helper, Image };
 
 struct Budget {
     std::optional<std::chrono::milliseconds> duration{std::chrono::seconds{120}};

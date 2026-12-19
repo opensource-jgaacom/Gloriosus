@@ -2,7 +2,6 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Controls
-import QtQuick.Dialogs
 import QtQuick.Layouts
 
 Item {
@@ -389,14 +388,14 @@ Item {
         }
     }
 
-    FileDialog {
+    DesktopFilePicker {
         id: fileDialog
         property string chatId
         property string replyId
         property int format
         property bool thread
         title: qsTr("Save to local file")
-        fileMode: FileDialog.SaveFile
+        save: true
         defaultSuffix: ["txt", "md", "json"][format]
         onAccepted: footer.chat.exportAnswerFile(chatId, replyId, selectedFile, format, thread)
     }

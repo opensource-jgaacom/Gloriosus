@@ -1,4 +1,5 @@
 #include "package_store.h"
+#include "../image/service.h"
 #include "hugging_face_repository.h"
 #include "package_transfer.h"
 #include "download_queue.h"
@@ -529,6 +530,8 @@ std::unique_ptr<IModelHub> make_model_hub(QString database_path, IEventSource *e
                 });
         }));
 #endif
+    if (auto image = image_generation::make_fit_runtime())
+        runtimes.push_back(std::move(image));
     return make_model_hub(std::move(database_path), std::move(adapters), events, models, std::move(runtimes));
 }
 

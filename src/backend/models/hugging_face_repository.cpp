@@ -236,6 +236,8 @@ QUrl search_url(const ModelSearchQuery &query)
     }
     if (query.purpose == u"local-llama")
         parameters.addQueryItem("apps", "llama.cpp");
+    if (query.purpose == u"image-generation")
+        parameters.addQueryItem("pipeline_tag", "text-to-image");
     if (!query.format.isEmpty())
         parameters.addQueryItem("filter", query.format);
     else if (query.discovery_formats.size() == 1)

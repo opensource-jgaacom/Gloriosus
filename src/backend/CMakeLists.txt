@@ -47,7 +47,7 @@ target_compile_definitions(gloriosus-backend PRIVATE GLORIOSUS_DEFAULT_SEARCH_PR
 target_include_directories(gloriosus-backend INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(gloriosus-backend
     PUBLIC gloriosus-api logfault::logfault
-    PRIVATE gloriosus-model-artifact Qt6::Concurrent SQLite::SQLite3 QCoro6::Core QCoro6::Network Qt6::Network
+    PRIVATE gloriosus-model-artifact Qt6::Concurrent SQLite3::SQLite3 QCoro6::Core QCoro6::Network Qt6::Network
 )
 
 qt_add_resources(gloriosus-backend assistant_personalities
@@ -60,3 +60,5 @@ if(GLORIOSUS_LOCAL_LLAMA)
     target_include_directories(gloriosus-backend PRIVATE ../local-llama)
     target_link_libraries(gloriosus-backend PRIVATE gloriosus-llama-discovery gloriosus-llama-chat)
 endif()
+
+add_subdirectory(image)

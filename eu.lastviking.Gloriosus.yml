@@ -1,4 +1,5 @@
 app-id: eu.lastviking.Gloriosus
+default-branch: main
 runtime: org.kde.Platform
 runtime-version: '6.10'
 sdk: org.kde.Sdk
@@ -27,6 +28,7 @@ modules:
       - -DBUILD_TESTING=OFF
       - -DGLORIOSUS_LOCAL_LLAMA=ON
       - -DGGML_VULKAN=ON
+      - -DGGML_VULKAN_SHADERC_SOURCE_DIR=/run/build/gloriosus/externals/shaderc
       - -DGLORIOSUS_KDE_COLOR_SCHEME=ON
       - -DFETCHCONTENT_SOURCE_DIR_GLORIOSUS_LLAMA_UPSTREAM=/run/build/gloriosus/externals/llama.cpp
     sources:
@@ -43,3 +45,24 @@ modules:
         url: https://codeload.github.com/ggml-org/llama.cpp/tar.gz/5acd922cd4bfe0322bdfb310bdab9cb07e5db035
         sha256: 06dba0bc92b246c0bd258170d86dc64a993f8f1970044620056005fa4196f65b
         dest: externals/llama.cpp
+      # Match GGML’s Vulkan Shaderc source pins for offline builds.
+      - type: archive
+        archive-type: tar-gzip
+        url: https://codeload.github.com/google/shaderc/tar.gz/b64fd42c4a2a9d501c47aca5d3571f7673a5e9cc
+        sha256: b0f73c2f50df5f24e78fae6d04f1e95131c65ea3ea13fd8998a317a5d632a51f
+        dest: externals/shaderc
+      - type: archive
+        archive-type: tar-gzip
+        url: https://codeload.github.com/KhronosGroup/glslang/tar.gz/e1b562a8bed273a02f30b59b66a5d499793cede5
+        sha256: 907174a24713c6202c146f164bf81783f1fbc79c8cb821a30f18f159eb980312
+        dest: externals/shaderc/third_party/glslang
+      - type: archive
+        archive-type: tar-gzip
+        url: https://codeload.github.com/KhronosGroup/SPIRV-Tools/tar.gz/ef96ed763b43b59b33b31b362f09a02b729fa1c9
+        sha256: 82c62146083fd558735a3171cf97cfc47903ca7d368482e87f94bd44883c0f00
+        dest: externals/shaderc/third_party/spirv-tools
+      - type: archive
+        archive-type: tar-gzip
+        url: https://codeload.github.com/KhronosGroup/SPIRV-Headers/tar.gz/04fd3caa1e8267e4d95c806cad901181728e1006
+        sha256: 392f4801409aad9c4f1b77745f179952fd6264e4c8bd0fc1bc45dfa6807bf6d0
+        dest: externals/shaderc/third_party/spirv-headers

@@ -2,7 +2,6 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Controls
-import QtQuick.Dialogs
 import QtQuick.Layouts
 
 RowLayout {
@@ -408,7 +407,7 @@ RowLayout {
         uiScale: tools.uiScale
     }
 
-    FileDialog {
+    DesktopFilePicker {
         id: textFile
         property string chatId
         title: qsTr("Insert text file")
@@ -416,7 +415,7 @@ RowLayout {
         onAccepted: tools.chat.insertTextFile(chatId, selectedFile)
     }
 
-    FileDialog {
+    DesktopFilePicker {
         id: mediaFile
         property string chatId
         property string modelId

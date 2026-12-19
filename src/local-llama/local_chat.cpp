@@ -2,6 +2,7 @@
 
 #include "local_chat.h"
 #include "llama_fit.h"
+#include <gloriosus/localinferenceadmission.h>
 #include <gloriosus/logging.h>
 #include "llama_load_parameters.h"
 #include "llama_runtime.h"
@@ -28,7 +29,6 @@ namespace {
 
 using namespace std::chrono_literals;
 constexpr auto chunk_capacity = 8192;
-std::timed_mutex load_memory;
 
 struct Channel {
     std::mutex mutex;
@@ -66,7 +66,7 @@ public:
         };
         params_.load_progress_callback_user_data = &stop;
         // A persisted registration may predate discovery checks or point to a replaced file.
-        std::unique_lock load_lock(load_memory, std::defer_lock);
+        std::unique_lock load_lock(local_model_load_memory, std::defer_lock);
         while (!load_lock.try_lock_for(20ms))
             if (stop.stop_requested())
                 throw std::runtime_error{"Embedded model loading was cancelled."};

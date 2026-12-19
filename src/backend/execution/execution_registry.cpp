@@ -51,7 +51,7 @@ ExecutionId Registry::registerExecution(Policy policy)
         reject("parented helper requires a valid interaction ID and conversation");
     if (policy.chat_context_tokens && (*policy.chat_context_tokens == 0 || *policy.chat_context_tokens > 1'000'000))
         reject("chat context token budget is out of range");
-    if (policy.purpose != Purpose::Chat && policy.purpose != Purpose::Helper)
+    if (policy.purpose != Purpose::Chat && policy.purpose != Purpose::Helper && policy.purpose != Purpose::Image)
         reject("unsupported execution purpose");
     if (policy.storage != StoragePolicy::Persistent && policy.storage != StoragePolicy::Temporary &&
         policy.storage != StoragePolicy::MemoryOnly)

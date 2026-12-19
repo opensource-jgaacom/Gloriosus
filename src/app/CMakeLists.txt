@@ -17,7 +17,9 @@ qt_add_qml_module(gloriosus-ui
     SOURCES qmltypes.h chatmarkdown.cpp proxymodel.h proxymodel.cpp searchmodel.h searchmodel.cpp voicemodel.h voicemodel.cpp
         securitydiagnostics.h securitydiagnostics.cpp
         pinnedmodeldownload.h pinnedmodeldownload.cpp
+        portalfilepicker.h portalfilepicker.cpp
         translatemodel.h translatemodel.cpp
+        imagegenerationmodel.h imagegenerationmodel.cpp
         transcriptmodel.h transcriptmodel.cpp transcriptcleanupsettings.h transcriptcleanupsettings.cpp
     QML_FILES
         qml/Main.qml
@@ -25,6 +27,7 @@ qt_add_qml_module(gloriosus-ui
         qml/AnswerFooter.qml
         qml/NotesPane.qml
         qml/ComposerTools.qml
+        qml/DesktopFilePicker.qml
         qml/ContextPolicies.qml
         qml/ComposerParameters.qml
         qml/AssistantsPane.qml
@@ -38,6 +41,7 @@ qt_add_qml_module(gloriosus-ui
         qml/NavigationButton.qml
         qml/RoundedToolTip.qml
         qml/FeaturePane.qml
+        qml/ImageGenerationPane.qml
         qml/AboutDialog.qml
         qml/SettingsPane.qml
         qml/SecurityPane.qml

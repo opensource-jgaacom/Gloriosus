@@ -21,3 +21,6 @@
 	path = externals/ggml
 	url = https://github.com/ggml-org/ggml.git
 	branch = master
+[submodule "externals/stable-diffusion.cpp"]
+	path = externals/stable-diffusion.cpp
+	url = https://github.com/leejet/stable-diffusion.cpp.git

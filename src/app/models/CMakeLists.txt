@@ -12,8 +12,8 @@ add_library(gloriosus-ui-models STATIC
     modelcatalog.cpp
     modelhubmodel.cpp
     modelhubmodel.h
-    native_model_dialog.cpp
-    native_model_dialog.h
+    native_file_dialog.cpp
+    native_file_dialog.h
     mcpmodel.cpp
     mcpmodel.h
     modelcatalog.h
@@ -33,7 +33,7 @@ if(TARGET gloriosus_kde_colors)
     target_link_libraries(gloriosus-ui-models PRIVATE gloriosus_kde_colors)
 endif()
 
-if(GLORIOSUS_LOCAL_LLAMA AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(Qt6 6.8 REQUIRED COMPONENTS DBus)
     target_compile_definitions(gloriosus-ui-models PRIVATE GLORIOSUS_PORTAL_DIALOG=1)
     target_link_libraries(gloriosus-ui-models PRIVATE Qt6::DBus)

@@ -2,7 +2,6 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Controls
-import QtQuick.Dialogs
 import QtQuick.Layouts
 
 Pane {
@@ -190,10 +189,9 @@ Pane {
         }
     }
 
-    FileDialog {
+    DesktopFilePicker {
         id: audioInput
         title: qsTr("Import audio")
-        fileMode: FileDialog.OpenFile
         onAccepted: {
             createDialog.audioSource = selectedFile
             createDialog.open()
@@ -419,11 +417,11 @@ Pane {
         }
     }
 
-    FileDialog {
+    DesktopFilePicker {
         id: output
         property int format: 0
-        fileMode: FileDialog.SaveFile
-        options: FileDialog.DontConfirmOverwrite
+        save: true
+        confirmOverwrite: false
         title: format === 0 ? qsTr("Export audio") : qsTr("Export transcript text")
         nameFilters: format === 0 ? [qsTr("WAV audio (*.wav)")] :
                     format === 1 ? [qsTr("Plain text (*.txt)")] : [qsTr("Markdown (*.md)")]

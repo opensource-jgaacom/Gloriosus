@@ -1,8 +1,9 @@
-#include "native_model_dialog.h"
+#include "native_file_dialog.h"
 
 #include <QCoreApplication>
 
 #include <stdexcept>
+#include <utility>
 
 #ifdef GLORIOSUS_PORTAL_DIALOG
 #include <QCoroTimer>
@@ -15,6 +16,7 @@
 #include <QDBusVariant>
 #include <optional>
 #include <QGuiApplication>
+#include <QRegularExpression>
 #include <QScopeGuard>
 #include <QUrl>
 #include <QUuid>
@@ -91,17 +93,19 @@ public slots:
 
 namespace gloriosus {
 
-QCoro::Task<QStringList> select_model_files(bool directory, std::stop_token stop)
+QCoro::Task<QStringList> select_native_files(NativeFileDialogOptions dialog, std::stop_token stop)
 {
 #ifdef GLORIOSUS_PORTAL_DIALOG
     using namespace std::chrono_literals;
+    const bool directory = dialog.mode == NativeFileMode::Directory;
+    const bool save = dialog.mode == NativeFileMode::Save;
     auto bus = QDBusConnection::sessionBus();
     const QString service = QStringLiteral("org.freedesktop.portal.Desktop");
     const QString request_interface = QStringLiteral("org.freedesktop.portal.Request");
     const QString object = QStringLiteral("/org/freedesktop/portal/desktop");
     const QString chooser = QStringLiteral("org.freedesktop.portal.FileChooser");
     const auto unavailable = [] {
-        return std::runtime_error{QCoreApplication::translate("ModelCatalog",
+        return std::runtime_error{QCoreApplication::translate("NativeFileDialog",
             "The native file picker is unavailable. Check your desktop’s XDG File Chooser portal.").toStdString()};
     };
     if (!bus.isConnected())
@@ -121,28 +125,46 @@ QCoro::Task<QStringList> select_model_files(bool directory, std::stop_token stop
     };
     if (!subscribe())
         throw unavailable();
+    bool requested = false;
     const auto cleanup = qScopeGuard([&] {
         disconnect();
-        if (!response.code)
+        if (requested && !response.code)
             bus.asyncCall(QDBusMessage::createMethodCall(service, request_path, request_interface, QStringLiteral("Close")));
     });
 
     QVariantMap options{
         {QStringLiteral("handle_token"), token},
-        {QStringLiteral("multiple"), !directory},
-        {QStringLiteral("directory"), directory},
         {QStringLiteral("modal"), true}
     };
-    if (!directory) {
+    if (save) {
+        if (!dialog.suggested_name.isEmpty())
+            options.insert(QStringLiteral("current_name"), dialog.suggested_name);
+    } else {
+        options.insert(QStringLiteral("multiple"), dialog.mode == NativeFileMode::OpenMultiple);
+        options.insert(QStringLiteral("directory"), directory);
+    }
+    if (!dialog.name_filters.isEmpty()) {
         qDBusRegisterMetaType<FilterPattern>();
         qDBusRegisterMetaType<QList<FilterPattern>>();
         qDBusRegisterMetaType<FileFilter>();
         qDBusRegisterMetaType<QList<FileFilter>>();
-        options.insert(QStringLiteral("filters"), QVariant::fromValue(QList<FileFilter>{{
-            QCoreApplication::translate("ModelCatalog", "GGUF models"),
-            {{0, QStringLiteral("*.[gG][gG][uU][fF]")}}
-        }}));
-    } else {
+        static const QRegularExpression filter_expression{QStringLiteral(R"(^(.+)\(([^()]+)\)$)")};
+        static const QRegularExpression whitespace{QStringLiteral(R"(\s+)")};
+        QList<FileFilter> filters;
+        for (const auto &name_filter : dialog.name_filters) {
+            const auto match = filter_expression.match(name_filter);
+            if (!match.hasMatch())
+                continue;
+            FileFilter filter{match.captured(1).trimmed(), {}};
+            for (const auto &pattern : match.captured(2).split(whitespace, Qt::SkipEmptyParts))
+                filter.patterns.append(FilterPattern{0, pattern});
+            if (!filter.patterns.isEmpty())
+                filters.append(std::move(filter));
+        }
+        if (!filters.isEmpty())
+            options.insert(QStringLiteral("filters"), QVariant::fromValue(filters));
+    }
+    if (directory) {
         auto version = QDBusMessage::createMethodCall(service, object,
             QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("Get"));
         version << chooser << QStringLiteral("version");
@@ -160,9 +182,12 @@ QCoro::Task<QStringList> select_model_files(bool directory, std::stop_token stop
         if (auto *window = QGuiApplication::focusWindow())
             parent = QStringLiteral("x11:") + QString::number(window->winId(), 16);
     }
-    auto message = QDBusMessage::createMethodCall(service, object, chooser, QStringLiteral("OpenFile"));
-    message << parent << QCoreApplication::translate("ModelCatalog",
-        directory ? "Choose a model directory" : "Choose GGUF model files") << options;
+    if (stop.stop_requested())
+        co_return QStringList{};
+    auto message = QDBusMessage::createMethodCall(service, object, chooser,
+        save ? QStringLiteral("SaveFile") : QStringLiteral("OpenFile"));
+    message << parent << dialog.title << options;
+    requested = true;
     QDBusPendingReply<QDBusObjectPath> reply = bus.asyncCall(message, 5000);
     // Obtain the handle before closing so cancellation also works with a different returned path.
     while (!reply.isFinished())
@@ -190,15 +215,28 @@ QCoro::Task<QStringList> select_model_files(bool directory, std::stop_token stop
     }
     co_return paths;
 #else
-    Q_UNUSED(directory);
+    Q_UNUSED(dialog);
     Q_UNUSED(stop);
-    throw std::runtime_error{"A native model picker is unavailable on this platform."};
+    throw std::runtime_error{"A native file picker is unavailable on this platform."};
     co_return QStringList{};
 #endif
+}
+
+QCoro::Task<QStringList> select_model_files(bool directory, std::stop_token stop)
+{
+    return select_native_files({
+        directory ? NativeFileMode::Directory : NativeFileMode::OpenMultiple,
+        QCoreApplication::translate("ModelCatalog",
+            directory ? "Choose a model directory" : "Choose GGUF model files"),
+        directory ? QStringList{} : QStringList{
+            QCoreApplication::translate("ModelCatalog", "GGUF models") + QStringLiteral(" (*.[gG][gG][uU][fF])")
+        },
+        {}
+    }, stop);
 }
 
 } // namespace gloriosus
 
 #ifdef GLORIOSUS_PORTAL_DIALOG
-#include "native_model_dialog.moc"
+#include "native_file_dialog.moc"
 #endif

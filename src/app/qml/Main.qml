@@ -14,6 +14,7 @@ ApplicationWindow {
     required property string qtVersion
     required property ChatModel chatModel
     required property ChatModel workflowModel
+    required property ImageGenerationModel imageGenerationModel
     required property AssistantModel assistantModel
     required property ApprovalModel approvalModel
     required property LogModel logModel
@@ -70,17 +71,14 @@ ApplicationWindow {
             transcriptPane.leaveEdit(() => Qt.callLater(window.close))
         }
     }
-    readonly property var featureDestinations: [
-        { route: "image", label: qsTr("Image"), description: qsTr("Generate images from prompts. This feature is being developed.") }
-    ]
     readonly property var primaryDestinations: [
         { route: "chat", label: qsTr("Chat") },
         { route: "workflows", icon: "skills", label: qsTr("Workflows") },
-        { route: "translate", label: qsTr("Translate") }
-    ].concat(featureDestinations, [
+        { route: "translate", label: qsTr("Translate") },
+        { route: "image", label: qsTr("Image") },
         { route: "dictation", icon: "voice", label: qsTr("Transcript") },
         { route: "notes", label: qsTr("Notes") }
-    ])
+    ]
     readonly property var destinations: primaryDestinations.concat([{ route: "settings" }])
 
     component RailButton: NavigationButton {
@@ -518,16 +516,16 @@ ApplicationWindow {
                 onOpenSettingsRequested: window.navigate("settings", () => settingsPane.openSection("translate"))
             }
 
-            Repeater {
-                model: window.featureDestinations
-
-                FeaturePane {
-                    required property var modelData
-                    objectName: "pane-" + modelData.route
-                    title: modelData.label
-                    description: modelData.description
-                    uiScale: window.uiScale
-                }
+            ImageGenerationPane {
+                objectName: "pane-image"
+                generation: window.imageGenerationModel
+                uiScale: window.uiScale
+                enterToRun: general.enterToSend
+                onOpenModelsRequested: window.navigate("settings", () => {
+                    window.modelHubModel.setPurpose("image-generation")
+                    window.modelHubModel.setTab(ModelHubModel.Discover)
+                    settingsPane.openSection("hub")
+                })
             }
 
             TranscriptPane {

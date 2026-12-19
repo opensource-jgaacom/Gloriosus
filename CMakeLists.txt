@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Gloriosus VERSION 0.2.0 LANGUAGES CXX)
+project(Gloriosus VERSION 0.2.0 LANGUAGES C CXX)
 
 set(GLORIOSUS_DEFAULT_SEARCH_PROVIDER "duckduckgo" CACHE STRING "Default web search provider for new profiles")
 set(gloriosus_search_providers duckduckgo searxng wikipedia brave cloudflare exa)
@@ -10,6 +10,9 @@ endif()
 
 find_package(Qt6 6.8 REQUIRED COMPONENTS Quick QuickControls2 Network Multimedia Concurrent)
 find_package(SQLite3 3.37 REQUIRED)
+if(NOT TARGET SQLite3::SQLite3) # CMake < 4.3
+    add_library(SQLite3::SQLite3 ALIAS SQLite::SQLite3)
+endif()
 qt_standard_project_setup(REQUIRES 6.8)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -52,7 +55,7 @@ endfunction()
 
 add_vendored_qcoro()
 
-# Both native engines must see the same pinned target before either is configured.
+# Native inference engines share one GGML target.
 function(add_vendored_ggml)
     if(NOT EXISTS "${PROJECT_SOURCE_DIR}/externals/ggml/CMakeLists.txt")
         message(FATAL_ERROR "Initialize the submodule with: git submodule update --init externals/ggml")
@@ -63,13 +66,19 @@ function(add_vendored_ggml)
     set(GGML_NATIVE OFF)
     set(GGML_BUILD_EXAMPLES OFF)
     set(GGML_BUILD_TESTS OFF)
-    set(GGML_METAL OFF)
     add_subdirectory(externals/ggml EXCLUDE_FROM_ALL)
 endfunction()
 
 include(CTest)
 option(GLORIOSUS_LOCAL_LLAMA "Build the Embedded llama provider and tests" ON)
+option(GLORIOSUS_LOCAL_IMAGE "Build the local image generation provider" ON)
+option(GGML_METAL "Build the shared GGML Metal backend" OFF)
 option(GGML_VULKAN "Build the shared GGML Vulkan backend" ${GLORIOSUS_LOCAL_LLAMA})
+if(GLORIOSUS_LOCAL_IMAGE)
+    # stable-diffusion.cpp requires longer tensor names. This field is part of
+    # ggml_tensor, so every engine and backend must use the same size.
+    add_compile_definitions(GGML_MAX_NAME=160)
+endif()
 add_vendored_ggml()
 
 add_subdirectory(src/api)

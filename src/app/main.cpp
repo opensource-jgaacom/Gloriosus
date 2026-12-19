@@ -4,6 +4,8 @@
 #include "transcriptmodel.h"
 #include "transcriptcleanupsettings.h"
 #include "translatemodel.h"
+#include "imagegenerationmodel.h"
+#include "image/service.h"
 #include "translation/service.h"
 #include "tools/search_sources.h"
 #include "approvalmodel.h"
@@ -41,6 +43,7 @@
 #include <QQmlApplicationEngine>
 #include <QtQml/QQmlExtensionPlugin>
 #include <QQuickStyle>
+#include <QQuickImageProvider>
 #include <QRegularExpression>
 #include <QSettings>
 #include <QStandardPaths>
@@ -431,7 +434,24 @@ int main(int argc, char **argv)
         QDir(data).filePath("cleanup-models"), *model_hub};
     gloriosus::TranscriptModel transcript_model{voice_model, microphone, database_path,
         QDir(data).filePath("transcripts"), transcript_cleanup, cleanup_settings};
+    const auto image_service = gloriosus::image_generation::make_service(database_path, executions);
+    gloriosus::ImageGenerationModel image_model{*image_service, events};
+    class GeneratedImageProvider final : public QQuickImageProvider {
+    public:
+        explicit GeneratedImageProvider(std::shared_ptr<const gloriosus::GeneratedImageBuffer> buffer)
+            : QQuickImageProvider(QQuickImageProvider::Image), buffer_(std::move(buffer)) {}
+        QImage requestImage(const QString &id, QSize *size, const QSize &) override
+        {
+            auto image = buffer_->read(id);
+            if (size)
+                *size = image.size();
+            return image;
+        }
+    private:
+        std::shared_ptr<const gloriosus::GeneratedImageBuffer> buffer_;
+    };
     QQmlApplicationEngine engine;
+    engine.addImageProvider("generated", new GeneratedImageProvider(image_model.imageBuffer()));
     engine.setInitialProperties({
         {"factoryRootPrompt", gloriosus::factory_root_prompt},
         {"baseFontPointSize", QFontInfo(QGuiApplication::font()).pointSizeF()},
@@ -449,6 +469,7 @@ int main(int argc, char **argv)
         {"translateModel", QVariant::fromValue(&translate_model)},
         {"chatModel", QVariant::fromValue(&chat_model)},
         {"workflowModel", QVariant::fromValue(&workflow_model)},
+        {"imageGenerationModel", QVariant::fromValue(&image_model)},
         {"assistantModel", QVariant::fromValue(&assistant_model)},
         {"approvalModel", QVariant::fromValue(&approval_model)},
         {"builtInToolsMarkdown", builtInToolsMarkdown(tools)},
@@ -479,6 +500,7 @@ int main(int argc, char **argv)
     }
     const auto exit_code = loaded ? app.exec() : fail("Cannot load the application window.");
     activation.close();
+    QCoro::waitFor(image_model.shutdown());
     QCoro::waitFor(translate_model.shutdown());
     QCoro::waitFor(transcript_model.shutdown());
     QCoro::waitFor(cleanup_settings.shutdown());

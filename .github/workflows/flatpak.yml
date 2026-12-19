@@ -8,6 +8,7 @@ on:
       - .gitmodules
       - eu.lastviking.Gloriosus.desktop
       - eu.lastviking.Gloriosus.yml
+      - scripts/flatpak-build.sh
       - include/**
       - src/**
       - externals/ggml
@@ -15,6 +16,7 @@ on:
       - externals/luau
       - externals/qcoro
       - externals/whisper.cpp
+      - externals/stable-diffusion.cpp
       - .github/workflows/flatpak.yml
       - '!**/*.md'
       - '!**/*.rst'
@@ -41,7 +43,7 @@ jobs:
         id: version
         shell: bash
         run: |
-          version="$(sed -nE 's/^project\(Gloriosus VERSION ([0-9]+\.[0-9]+\.[0-9]+) LANGUAGES CXX\)$/\1/p' CMakeLists.txt)"
+          version="$(sed -nE 's/^project\(Gloriosus VERSION ([0-9]+\.[0-9]+\.[0-9]+) LANGUAGES C CXX\)$/\1/p' CMakeLists.txt)"
           if [[ -z "$version" ]]; then
             echo 'Failed to read the Gloriosus version from CMakeLists.txt' >&2
             exit 1
@@ -52,7 +54,7 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends elfutils flatpak flatpak-builder
+          sudo apt-get install -y --no-install-recommends elfutils flatpak flatpak-builder jq ostree
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           manifest="$(flatpak-builder --show-manifest eu.lastviking.Gloriosus.yml)"
           runtime="$(jq -er '.runtime + "//" + .["runtime-version"]' <<< "$manifest")"
@@ -71,17 +73,10 @@ jobs:
         run: |
           app_id=eu.lastviking.Gloriosus
           build_dir=build/flatpak/app
-          repo=build/flatpak/repo
-          mkdir -p build/flatpak
-          flatpak-builder --user \
-            --disable-rofiles-fuse --force-clean --default-branch=main \
-            --state-dir=build/flatpak/state --repo="$repo" \
-            "$build_dir" "$app_id.yml"
+          bash scripts/flatpak-build.sh "$BUNDLE"
           test -f "$build_dir/export/share/applications/$app_id.desktop"
           test -f "$build_dir/export/share/icons/hicolor/256x256/apps/$app_id.png"
           test "$(flatpak build --runtime "$build_dir" /app/bin/gloriosus --version)" = "Gloriosus $APP_VERSION"
-          flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
-            "$repo" "$BUNDLE" "$app_id" main
 
       - name: Upload the Flatpak bundle
         uses: actions/upload-artifact@v7

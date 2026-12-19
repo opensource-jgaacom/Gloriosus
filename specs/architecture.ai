@@ -181,6 +181,13 @@ MUST Translate use a single NoHistory generation on the configured private model
 MUST keep translation text, results and clipboard images in session memory. Persist only translation preferences and explicitly opted-in diagnostic logs. Use the existing dictation, inference and attachment validation boundaries.
 MUST bind selected files and clipboard images to the intended destination. Clipboard images are bounded PNG data held in RAM and cannot be serialized as conversation attachments.
 
+[image_generation]
+MUST use an independent local text-to-image execution with memory-only source, preview and result state. Do not send prompts or results over the network or include them in inference diagnostics.
+MUST resolve required checkpoint, denoiser, encoder and VAE roles through the installed package inventory. Keep file references and provider contexts backend-local.
+MUST use the pinned stable-diffusion.cpp C API on a dedicated worker with shared GGML, runtime local-device discovery and backend-owned model reuse. Share substantial model-load admission with Embedded llama.
+MUST bound dimensions, keep only the latest preview, and join provider work before reporting cancellation or releasing its context.
+MUST export only an explicit completed result. Scale from the source image, use the native Save As flow, and encode with a runtime-supported explicit writer format.
+
 [workflows]
 MUST list saved and private workflows separately from chats. Reuse the chat composer, assistant selection, tool gateway, approvals, and run transcript.
 MUST use only the expanded assistant prompt, literal reusable instructions, and the current input when starting a run. Keep tool exchanges and compatible provider continuation within that run. Never include earlier runs or compact or recall their content.

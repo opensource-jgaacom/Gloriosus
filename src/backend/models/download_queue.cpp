@@ -554,7 +554,8 @@ QCoro::Task<void> DownloadQueue::run(Job &job)
     LFLOG_DEBUG << "Promoting verified package, job=" << uuid(id.value).toStdString();
     const auto promotion = QtConcurrent::run([paths, &verified] { promotePackage(paths, *verified); });
     co_await promotion;
-    const auto format = verified->package.layout.format;
+    const bool offer_to_chat = verified->package.layout.format == u"gguf" &&
+        !verified->package.layout.architecture.startsWith(u"image-");
     LFLOG_DEBUG << "Publishing model package, job=" << uuid(id.value).toStdString();
     const auto installed = co_await store_.publishManaged(std::move(verified->package),
         pinned ? paths.specialist_folder : installDirectory(paths), bool(pinned));
@@ -563,7 +564,7 @@ QCoro::Task<void> DownloadQueue::run(Job &job)
         emit events_->eventReceived(BackendEvent{BackendEvent::InstalledPackagesChanged{installed}});
     job.status.binding_error.clear();
     job.status.runtime_model.reset();
-    if (models_ && format == u"gguf") {
+    if (models_ && offer_to_chat) {
         try {
             LFLOG_DEBUG << "Registering installed model, job=" << uuid(id.value).toStdString();
             const auto model = co_await bind_package(*models_, installed, stop);
