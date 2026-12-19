@@ -1,0 +1,49 @@
+# PDF generation — agent specification
+
+Follow [architecture.ai](architecture.ai), [tools.ai](tools.ai), and [../agents.md](../agents.md). Apply the document provenance and retention rules from [web-search.ai](web-search.ai) when rendering derived content.
+
+## Scope
+
+Build one native PDF service for general documents and résumés/CVs. Use it from desktop export and authorized native tool calls in chats and workflows. A future MCP server can expose the same operation. The first release requires no MCP server, scripting runtime, web service, or external PDF executable. The feature must work offline across supported desktop distributions, including Flatpak.
+
+## Requests and results
+
+- Accept either UTF-8 Markdown for a general document or a JSON Resume object for a résumé/CV. Bundle a pinned upstream [JSON Resume schema](https://github.com/jsonresume/jsonresume.org/tree/main/packages/schema) and validate locally. Support sparse valid résumés and omit empty sections. Preserve valid fields and extensions on import and export even when a template cannot display them. Surface any populated section omitted by the selected template.
+- A targeted CV workflow takes a master JSON Resume and a job description, then produces a separate, editable JSON Resume draft. It may select, reorder, and rephrase supported experience. Flag unsupported claims for review and leave the master intact. Validate the draft before rendering. Keep any inference and transfer permissions in the workflow. PDF rendering never invokes a model.
+- Take a template ID, page size (A4 or Letter), optional page limit, optional title, footer and disclaimer settings, and explicit attachment references where supported. Render settings belong to the application or request, outside the portable résumé data. Select the catalog's default for the input kind when no template is specified. Reject unknown IDs and incompatible explicit selections.
+- Return an opaque artifact reference, MIME type `application/pdf`, actual page count, and typed warnings. Make failures actionable through structured errors for invalid input, unsupported template/options, resource limits, cancellation, and rendering failure. A requested page limit is a layout check. Return the complete preview with a warning when the limit is exceeded. Never clip content, omit sections to fit, or silently shrink type.
+- Use one backend operation, `create_pdf`, behind the desktop and tool adapters. Use the existing tool registry, canonical IDs, schemas, execution policy, and result handling for agent calls. Keep the shared contract transport-neutral and use existing document/artifact types where they meet the requirements. A model-facing result carries bounded metadata and an authorized opaque reference.
+
+## Native layout and export
+
+- Implement in C++ with Qt. Use `QTextDocument` for text layout and `QPdfWriter` for PDF output, with explicit pagination and painting where required for page furniture and reliable breaks. Compose templates within the supported rich-text subset. Validate output fidelity before adopting any additional rendering dependency.
+- Use native text for body content, preserve working safe hyperlinks and readable text extraction, and keep body layout independent of UI theme and scale. General documents support headings, paragraphs, lists, tables, code blocks, links, and approved image attachments. Keep headings with the next block where practical, and handle multipage content without footer collisions or blank trailing pages.
+- Run expensive layout and rendering on a bounded worker. Use QCoro at asynchronous boundaries, respect Qt object affinity, and propagate cancellation and deadlines. Bound input sizes, nesting, attachment bytes and decoded dimensions, page count, PDF bytes, and concurrent jobs. Check limits while producing output. Publish a complete artifact only after successful finalization.
+- Preview the actual generated PDF and show page count and warnings. Let the user save the reviewed bytes through the native save dialog. Regenerate after edits and prevent stale renders from replacing the current preview.
+
+## Page footer and AI disclaimer
+
+- Offer an independent footer toggle, editable footer text, and a page-number toggle. When enabled, draw the footer on every page, including any page containing the disclaimer. Reserve and validate its height before paginating. Page numbers start at one.
+- Offer an independent AI disclaimer toggle and editable text. Include the enabled, nonempty disclaimer once, as the final body block. Flow it onto a new page if needed and include that page in the count and limit check. Report enabled-but-empty text as a validation error. Treat both texts as plain text with normal line wrapping.
+- Keep reusable user defaults in profile settings and resolve request overrides before rendering. Default the AI disclaimer to off until the user enables it. A disabled footer or disclaimer contributes no layout space. Use the same settings for preview, tool output, and export.
+
+## Bundled template catalog
+
+- Give each template its own directory of bundled resources. Register it through one catalog manifest or equivalent metadata entry. Record stable ID, display name, description, accepted input kind, supported layout features, page defaults, preview, and upstream provenance where applicable. Diagnose duplicate IDs and invalid metadata during validation. Keep IDs stable across style updates and never reassign one to an unrelated design.
+- Keep section placement, typography, spacing, colors, fonts, and formatting rules in the template. Give templates a shared, documented set of escaped fields and layout primitives for each input kind. Reuse section mapping, date and link formatting, pagination, footers, and disclaimer behavior. Adding a normal template requires only its bundled resources, its catalog entry, and validation fixtures. The UI and tool schema discover templates through the catalog and contain no per-template switches.
+- Use the MIT-licensed [JSON Resume Class theme](https://github.com/jsonresume/jsonresume-theme-class) as the first CV port. Pin its upstream revision, retain license notices, and preserve its design in the native template. Verify redistribution and PDF embedding rights for fonts and other assets separately. Record any substitutions needed for licensing or rendering.
+- Aim for about five release templates across both input kinds. Include a plain single-column résumé suitable for automated text extraction, a compact résumé, a longer technical CV, a general report, and a simple letter or memo. Treat those as selection targets. Compare mature open-source designs using representative data, then ship the strongest distinct designs that pass the release checks. Favor readable typography, useful layout differences, good multipage behavior, and asset licenses compatible with redistribution. Bundle assets locally and preserve their attribution.
+
+## Execution policy and future MCP
+
+- Treat Markdown, résumé values, links, and attachments as untrusted data. Render inert content with escaped bindings. Accept only bundled template IDs. Resolve images only from authorized attachments and bundled resources. Block content-driven file reads, external resource loading, and executable markup. Imported image URLs and schema references never trigger a fetch. Validate hyperlink schemes separately from resource loading.
+- Apply execution storage policy and inherited source retention independently. Keep private and temporary generated bytes, previews, and metadata in RAM. Derived PDFs inherit the strictest applicable source restriction. Revalidate each preview, export, and artifact retrieval against scope and retention. Release execution-only artifacts on expiry, and prevent cancellation or a failed render from publishing partial output. Keep document contents out of normal logs.
+- Defer publishing an MCP endpoint. When added, expose template discovery and rendering through a thin adapter using the same typed operations, validated inputs, limits, and authorization. Resolve artifact retrieval through authorized MCP transport and caller scope. Give clients neither raw filesystem paths nor access to another caller's artifacts.
+
+## Acceptance checks
+
+- Render the same input through desktop export and the native tool using the same template and settings. Verify the preview reflects the exported PDF, with no external runtime or network required.
+- Check every bundled template on A4 and Letter with representative sparse and multi-page inputs. Include a three-page technical CV with long links, Unicode names, and a missing end date. Verify selectable text and extraction order, readable links, complete content, and clean page breaks.
+- Exercise footer, numbering, and disclaimer independently and together. Include a disclaimer that pushes the document over the limit. Verify settings outside the résumé survive an edit/export cycle and that a valid source résumé round-trips with its fields preserved.
+- Add a fixture template using catalog registration only. Verify discovery, incompatible selection errors, and validation of duplicate IDs and source/license metadata.
+- Exercise malformed input, inaccessible attachments, attempted external loads, budget exhaustion, cancellation, and retention boundaries. Confirm that file or network references do not load, unpublished work leaves no artifacts, and an expired or unauthorized reference cannot retrieve bytes.
