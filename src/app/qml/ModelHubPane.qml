@@ -134,7 +134,8 @@ Pane {
 
     component DetailFile: HubText {
         required property var file
-        text: qsTr("%1 · %2 · %3").arg(file.name).arg(file.role).arg(file.size)
+        text: [qsTr("%1 · %2 · %3").arg(file.name).arg(file.role).arg(file.size),
+               file.source ?? "", file.reuse ? qsTr("Available for reuse") : ""].filter(Boolean).join("\n")
     }
 
     component PublisherTile: Label {
@@ -961,8 +962,10 @@ Pane {
                                             confirmation.entry = resultRow.rowKey
                                             confirmation.revision = card.info.revision
                                             confirmation.variant = card.variant.variant
-                                            confirmation.summary = qsTr("%1 · %2\nTotal download size: %3")
-                                                .arg(resultRow.rowLabel).arg(card.variant.variant).arg(card.variant.size)
+                                            confirmation.summary = qsTr("%1 · %2\nEstimated installed size %3\nAdditional download estimate %4")
+                                                .arg(resultRow.rowLabel).arg(card.variant.name).arg(card.variant.size)
+                                                .arg(card.variant.additional)
+                                            confirmation.components = card.variant.files ?? []
                                             confirmation.risk = card.variant.risk ?? ""
                                             confirmation.open()
                                         }
@@ -980,6 +983,14 @@ Pane {
                             Accessible.name: resultRow.rowLabel
                             Accessible.description: [resultRow.rowSubtitle, libraryRow.summary.state].filter(Boolean).join(" · ")
                             Keys.onReturnPressed: click()
+                            Keys.onPressed: event => {
+                                if (event.key === Qt.Key_F2 && pane.hub.tab === ModelHubModel.Installed) {
+                                    event.accepted = true
+                                    results.currentIndex = resultRow.index
+                                    pane.hub.select(resultRow.rowKey)
+                                    renameModel.editSelection(libraryRow)
+                                }
+                            }
                             onClicked: {
                                 results.currentIndex = resultRow.index
                                 pane.hub.select(resultRow.rowKey)
@@ -1129,6 +1140,12 @@ Pane {
                                 }
                             }
                         }
+                        Button {
+                            id: renameButton
+                            visible: pane.detail.customName !== undefined
+                            text: qsTr("Set custom name")
+                            onClicked: renameModel.editSelection(renameButton)
+                        }
                         HubText {
                             visible: !!text
                             text: pane.detail.description ?? ""
@@ -1190,6 +1207,10 @@ Pane {
                         visible: pane.hub.tab === ModelHubModel.Discover && (pane.detail.title ?? "").length > 0
 
                         Heading { text: qsTr("Quantizations and variants") }
+                        HubText {
+                            visible: !!pane.detail.architecture
+                            text: qsTr("Architecture · %1").arg(pane.detail.architecture ?? "")
+                        }
                         GridLayout {
                             Layout.fillWidth: true
                             Layout.minimumWidth: 0
@@ -1239,8 +1260,10 @@ Pane {
                                     confirmation.entry = pane.hub.selectedKey
                                     confirmation.revision = pane.detail.revision ?? ""
                                     confirmation.variant = pane.hub.selectedVariant
-                                    confirmation.summary = qsTr("%1 · %2\nTotal download size: %3").arg(pane.detail.title)
-                                        .arg(pane.selected.label).arg(pane.detail.total)
+                                    confirmation.summary = qsTr("%1 · %2\nEstimated installed size %3\nAdditional download estimate %4")
+                                        .arg(pane.detail.title).arg(pane.selected.label)
+                                        .arg(pane.detail.total).arg(pane.detail.additional)
+                                    confirmation.components = pane.detail.files ?? []
                                     confirmation.risk = pane.detail.risk ?? ""
                                     confirmation.open()
                                 }
@@ -1250,7 +1273,7 @@ Pane {
                             visible: !(pane.detail.fitBusy ?? false) && !pane.hub.variants.length
                             text: (pane.detail.hiddenVariants ?? 0) > 0 ? qsTr("All variants are unsuitable for these assumptions.")
                                 : pane.detail.restricted ? qsTr("Access is restricted. Check your repository credentials.")
-                                : qsTr("No installable variants are available.")
+                                : (pane.detail.packageReason || qsTr("No installable variants are available."))
                         }
                         FlatAction {
                             Layout.maximumWidth: Math.max(0, scroll.availableWidth - 32 * pane.uiScale)
@@ -1338,7 +1361,7 @@ Pane {
 
                         Disclosure {
                             id: fileToggle
-                            text: qsTr("Repository files (%1)").arg((pane.detail.files ?? []).length + (pane.detail.otherFiles ?? []).length)
+                            text: qsTr("Components and dependencies (%1)").arg((pane.detail.files ?? []).length)
                         }
                         HubText {
                             visible: !!pane.detail.total
@@ -1425,6 +1448,72 @@ Pane {
     }
 
     Dialog {
+        id: renameModel
+        property string modelKey
+        property string defaultName
+        property Item previousFocus
+
+        anchors.centerIn: parent
+        width: Math.min(pane.width, 420 * pane.uiScale)
+        modal: true
+        title: qsTr("Custom model name")
+        onOpened: {
+            customModelName.forceActiveFocus()
+            customModelName.selectAll()
+        }
+        onClosed: if (previousFocus?.visible) previousFocus.forceActiveFocus()
+
+        function editSelection(focusItem) {
+            const detail = pane.hub.detail
+            if (detail.customName === undefined)
+                return
+            previousFocus = focusItem
+            modelKey = pane.hub.selectedKey
+            defaultName = detail.defaultName
+            customModelName.text = detail.customName
+            open()
+        }
+
+        function save() {
+            if (pane.hub.saveDisplayName(modelKey, customModelName.text))
+                close()
+        }
+
+        contentItem: ColumnLayout {
+            Label {
+                text: qsTr("Leave blank to use the default name.")
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+            TextField {
+                id: customModelName
+                Layout.fillWidth: true
+                Accessible.name: qsTr("Custom model name")
+                placeholderText: renameModel.defaultName
+                onAccepted: renameModel.save()
+            }
+            Label {
+                visible: text.length > 0
+                text: pane.hub.error
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+        }
+        footer: DialogButtonBox {
+            Button {
+                text: qsTr("Save")
+                DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
+                onClicked: renameModel.save()
+            }
+            Button {
+                text: qsTr("Cancel")
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+            }
+            onRejected: renameModel.reject()
+        }
+    }
+
+    Dialog {
         id: deleteConfirmation
         objectName: "modelHubDeleteConfirmation"
         property string packageKey
@@ -1451,9 +1540,10 @@ Pane {
         property string variant
         property string summary
         property string risk
+        property var components: []
         onOpened: riskAcknowledgement.checked = false
         anchors.centerIn: parent
-        width: Math.min(pane.width - 16 * pane.uiScale, 450 * pane.uiScale)
+        width: Math.min(pane.width - 16 * pane.uiScale, 560 * pane.uiScale)
         title: qsTr("Install model package")
         modal: true
         standardButtons: Dialog.Ok | Dialog.Cancel
@@ -1467,9 +1557,24 @@ Pane {
             Label {
                 Layout.fillWidth: true
                 text: [confirmation.summary, qsTr("Revision %1").arg(confirmation.revision),
-                       confirmation.risk].filter(Boolean).join("\n")
+                       confirmation.components.some(file => file.reuse)
+                           ? qsTr("If a reusable file is unavailable, the queue can download it from its listed source.")
+                           : "", confirmation.risk].filter(Boolean).join("\n")
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
+            }
+            ListView {
+                visible: count > 0
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(175 * pane.uiScale, contentHeight)
+                clip: true
+                model: confirmation.components
+                ScrollBar.vertical: ScrollBar {}
+                delegate: DetailFile {
+                    required property var modelData
+                    width: ListView.view.width
+                    file: modelData
+                }
             }
             CheckBox {
                 id: riskAcknowledgement

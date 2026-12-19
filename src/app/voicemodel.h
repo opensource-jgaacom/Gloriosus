@@ -11,10 +11,12 @@
 
 namespace gloriosus {
 
+class ModelHubModel;
+
 class VoiceModel final : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool enabled READ enabled WRITE setEnabled NOTIFY preferencesChanged)
-    Q_PROPERTY(QVariantList models READ models CONSTANT)
+    Q_PROPERTY(QVariantList models READ models NOTIFY modelNamesChanged)
     Q_PROPERTY(int selectedModel READ selectedModel WRITE setSelectedModel NOTIFY preferencesChanged)
     Q_PROPERTY(bool modelInstalled READ modelInstalled NOTIFY downloadChanged)
     Q_PROPERTY(bool gpuEnabled READ gpuEnabled WRITE setGpuEnabled NOTIFY preferencesChanged)
@@ -41,6 +43,7 @@ class VoiceModel final : public QObject {
     Q_PROPERTY(float level READ level NOTIFY recordingUpdated)
 
 public:
+    void useModelDisplayNames(ModelHubModel &hub);
     enum State { Idle, NeedsModel, WaitingForModel, RequestingPermission, Recording, Transcribing, Failed };
     Q_ENUM(State)
 
@@ -100,6 +103,7 @@ public:
     Q_INVOKABLE void cancel();
 
 signals:
+    void modelNamesChanged();
     void preferencesChanged();
     void devicesChanged();
     void downloadChanged();
@@ -109,6 +113,7 @@ signals:
     void transcribed(QString text);
 
 private:
+    ModelHubModel *model_names_ = nullptr;
     void setPreference(const QString &key, const QVariant &value);
     void beginCapture();
     void setState(State state, QString error = {});

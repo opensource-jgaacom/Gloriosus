@@ -1,4 +1,5 @@
 #include "voicemodel.h"
+#include "models/modelhubmodel.h"
 
 #include <gloriosus/pinnedmodels.h>
 
@@ -17,6 +18,14 @@ QVariant languageRow(const QString &code, const QString &name)
 {
     return QVariantMap{{"code", code}, {"name", name}};
 }
+}
+
+void VoiceModel::useModelDisplayNames(ModelHubModel &hub)
+{
+    model_names_ = &hub;
+    connect(&hub, &ModelHubModel::displayNamesChanged, this, [this] {
+        emit modelNamesChanged();
+    });
 }
 
 VoiceModel::VoiceModel(QSettings &settings, QString modelDirectory, MicrophoneLease *lease,
@@ -82,7 +91,12 @@ void VoiceModel::setEnabled(bool value)
 
 QVariantList VoiceModel::models() const
 {
-    return {tr("Small (488 MB)"), tr("Medium (1.53 GB)"), tr("Large v3 (3.10 GB)")};
+    QVariantList choices{tr("Small (488 MB)"), tr("Medium (1.53 GB)"), tr("Large v3 (3.10 GB)")};
+    if (model_names_) {
+        for (int index = 0; index < choices.size(); ++index)
+            choices[index] = model_names_->modelDisplayName(whisperPackage(WhisperModel(index)), choices[index].toString());
+    }
+    return choices;
 }
 
 int VoiceModel::selectedModel() const

@@ -23,6 +23,7 @@ struct ModelFitRuntime {
         QString name;
         bool shared_memory = false;
         std::optional<quint64> vram_bytes;
+        bool cpu = false;
     };
     QString key;
     QString name;
@@ -53,6 +54,11 @@ struct ModelMemoryFit {
     bool operator==(const ModelMemoryFit &) const = default;
 };
 
+/** @brief Package evidence, independent of CPU and device budgets. */
+enum class ModelPackageStatus {
+    Unassessed, Ready, ComponentsRequired, UnknownArchitecture, UnsupportedArchitecture, UnsupportedLayout
+};
+
 struct ModelFitEstimate {
     Support compatibility = Support::Unknown;
     QString device;
@@ -75,6 +81,11 @@ struct ModelFitEstimate {
     bool inspection_retryable = false;
     QString compatibility_reason;
     bool out_of_scope = false; ///< Known incompatibility or all plausible placements exceed.
+    ModelPackageStatus package_status = ModelPackageStatus::Unassessed;
+    [[nodiscard]] bool installation_blocked() const
+    {
+        return package_status != ModelPackageStatus::Unassessed && package_status != ModelPackageStatus::Ready;
+    }
     QString memory_reason; ///< Why the runtime could not complete its memory estimate.
     bool operator==(const ModelFitEstimate &) const = default;
 };

@@ -10,7 +10,11 @@
 #include <list>
 #include <functional>
 
+class QSettings;
+
 namespace gloriosus {
+
+class ModelCatalog;
 
 class IEventSource;
 
@@ -36,6 +40,7 @@ class ModelHubModel final : public QAbstractListModel {
     Q_PROPERTY(bool showUnsuitable READ showUnsuitable WRITE setShowUnsuitable NOTIFY visibilityChanged)
     Q_PROPERTY(int tab READ tab NOTIFY tabChanged)
     Q_PROPERTY(QString error READ error NOTIFY errorChanged)
+    Q_PROPERTY(QVariantMap displayNames READ displayNames NOTIFY displayNamesChanged)
 
 public:
     enum Tab { Discover, Installed, Downloads };
@@ -45,6 +50,13 @@ public:
     ModelHubModel(IModelHub &hub, IEventSource &events, Launcher launcher = {});
     ~ModelHubModel() override;
     QCoro::Task<void> shutdown();
+
+    void configureDisplayNames(ModelCatalog &catalog, QSettings &settings);
+    QVariantMap displayNames() const { return display_names_; }
+    QString modelDisplayName(const QString &id, const QString &fallback) const;
+    QString modelDisplayName(const ModelPackageId &id, const QString &fallback) const;
+    QVariantList namedChoices(QVariantList rows, const char *role = "label") const;
+    Q_INVOKABLE bool saveDisplayName(const QString &id, const QString &name);
 
     int rowCount(const QModelIndex &parent = {}) const override;
     bool canFetchMore(const QModelIndex &parent = {}) const override;
@@ -99,6 +111,7 @@ public:
     Q_INVOKABLE void controlDownload(const QString &action);
 
 signals:
+    void displayNamesChanged();
     void repositoriesChanged();
     void repositoryChanged();
     void purposeChanged();
@@ -127,6 +140,13 @@ private:
     void setError(QString text);
     void displayError(QString text);
     void updateRows();
+    void updateDisplayNames();
+    QString packageDisplayName(const InstalledModelPackage &package) const;
+    QSettings *name_settings_ = nullptr;
+    ModelCatalog *catalog_ = nullptr;
+    QVariantMap custom_names_;
+    QVariantMap display_names_;
+    QVariantList deployments_;
     void requestPage();
     void refillIfNeeded();
     void refreshSelection();

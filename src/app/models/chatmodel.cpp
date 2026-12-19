@@ -1,4 +1,5 @@
 #include "chatmodel.h"
+#include "modelhubmodel.h"
 #include "chattext.h"
 
 #include <gloriosus/logging.h>
@@ -171,6 +172,20 @@ QVariantMap usage_row(const UsageTotal &usage, bool empty_is_zero = false)
 }
 
 } // namespace
+
+QVariantList ChatModel::models() const
+{
+    return model_names_ ? model_names_->namedChoices(models_) : models_;
+}
+
+void ChatModel::useModelDisplayNames(ModelHubModel &hub)
+{
+    model_names_ = &hub;
+    connect(&hub, &ModelHubModel::displayNamesChanged, this, [this] {
+        emit modelsChanged();
+        emit currentModelChanged();
+    });
+}
 
 ChatModel::ChatModel(IConversationService &conversations, IModelService &models, IEventSource &events,
                      IPromptService *prompts, QSettings *profile, bool workflow)
@@ -504,7 +519,8 @@ QString ChatModel::modelLabel(const ModelId &id) const
     for (const auto &item : models_) {
         const auto row = item.toMap();
         if (row.value("key").toString() == key(id))
-            return row.value("label").toString();
+            return model_names_ ? model_names_->modelDisplayName(key(id), row.value("label").toString())
+                                : row.value("label").toString();
     }
     return tr("%1 · %2").arg(id.model, key(id.provider));
 }

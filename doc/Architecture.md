@@ -274,6 +274,21 @@ The query sends no hardware information or parameter bound. The parameter
 index does not establish missing-value coverage or the total memory needed
 by a specific variant.
 
+Repository packages can offer several immutable component plans for the
+same primary weights. Each plan lists the selected roles and sizes before
+confirmation. An independently sourced member carries its repository entry,
+revision, path and SHA-256. A plan includes those members in its identity,
+so resuming a transfer does not silently select different components. Native
+references from existing model imports remain in place.
+
+The package transfer worker can reuse a matching managed artifact through a
+hard link when the storage supports it. It verifies the link against the
+selected size and checksum before publication. Each installation owns its own
+directory entry, so removing one installation leaves other links valid.
+Components without a reusable identity follow the usual transfer path.
+The inventory and promotion receipts preserve per-member provenance and
+digests while accepting older records that omit those fields.
+
 The profile owns download jobs and emits typed invalidations as their snapshots
 change. A job re-resolves its pinned manifest when it resumes and appends to a
 partial file only when the repository metadata, strong entity tag and byte
@@ -368,16 +383,54 @@ backend resolves installed package component roles, validates the requested
 dimensions and device, and runs an in-process image provider on a dedicated
 worker. The first provider uses the stable-diffusion.cpp C API and the existing
 GGML registry. It retains one model context and shares model-load admission
-with Embedded llama. The provider owns its file allowlist and uses current
-memory budgets for allocation planning. The Models Hub fit adapter reports
-known component sizes and leaves peak memory unknown.
+with Embedded llama. The provider owns its file allowlist and validates the
+loaded model family. Its registry defines component roles, compatible
+encoder and VAE identities, recognized layouts and sampling defaults.
+Repository discovery uses structured metadata and filename evidence, with
+bounded config and weight-header reads where available. The install fit
+assessment separates missing components and unsupported layouts from CPU
+and GPU budget estimates. Its peak estimates include the selected weights,
+host staging and a size-dependent workspace with tiled VAE decoding. Exact
+memory depends on the weight precision and backend allocations.
+
+The provider accepts complete single-file checkpoints, separately supplied
+denoisers and supported indexed safetensors primary weights. The package
+plan lists each expected shard and the provider verifies the index against
+those members before loading. Sharded GGUF diffusion weights, arbitrary
+Diffusers pipelines, reference-image generation and custom runtime patches
+are outside this integration.
+
+The registry covers SD 1.x/2.x, SDXL, SD3/3.5, FLUX.1, FLUX.2 Dev and
+Klein, FLUX.3 Image Klein, Qwen Image and 2.1 (including Turbo), Z-Image
+(including Turbo and L2P), Chroma and Radiance, Anima, Krea2, Ovis Image,
+ERNIE Image, Nucleus-Image, PixArt and Longcat-Image. Some require matching files in their selected
+repository. The registry supplies known cross-repository pins where reviewed.
+For existing GGUF language downloads the repository can offer a text-only
+plan alongside the plan with its associated projector. The llama.cpp
+adapter still validates projector support and reports usable capabilities
+from the actual installed files.
+
+Settings → Images stores the preferred generation preset, sampling override
+and enabled Save As formats in the profile. The pane keeps its own session
+overrides and uses the installed catalog label and package ID for model
+selection. The provider filters size presets by its dimensions and alignment
+and validates the request again before inference. Auto uses the model's
+sampling default. A fixed sigma schedule keeps its own step count.
 
 The pane observes the latest bounded progress and preview snapshot. Cancellation
 goes through the execution registry, and the worker joins before the job
-completes or the model context is released. The completed image stays in memory
-until the next run or shutdown. An explicit local export scales from that image
-and encodes on a worker via a Qt image writer. The feature adds no model calls,
-file access or tools to MCP.
+completes or the model context is released. Named image projects retain a prompt,
+generation settings and an ordered image history. Private projects stay in
+memory and saved projects automatically write original PNGs with a versioned
+profile-owned manifest. PNG writes finish before the manifest publishes their
+references. Saved full-resolution images are decoded when selected.
+
+Save As starts at the selected image's original size and scales from that image
+on a worker. Open in viewer can hand an existing project PNG to the desktop.
+Unsaved images use a temporary PNG in a directory owned by the running instance.
+The app asks for permission before writing a private image for an external
+viewer and removes its temporary directory on normal shutdown. The feature adds
+no model calls, file access or tools to MCP.
 
 ### Transcript
 

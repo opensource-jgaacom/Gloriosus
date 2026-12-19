@@ -21,6 +21,7 @@ Pane {
     property ProxyModel proxyModel
     property SearchModel searchModel
     property ModelHubModel modelHub
+    property ImageGenerationModel imageGeneration
     property TranslateModel translator
     property VoiceModel voice
     property TranscriptCleanupSettings cleanupSettings
@@ -79,13 +80,15 @@ Pane {
             { id: "appearance", icon: "appearance", name: qsTr("Appearance") },
             { id: "notifications", icon: "notifications", name: qsTr("Notifications") },
             { id: "voice", icon: "voice", name: qsTr("Voice") },
+            { id: "images", icon: "image", name: qsTr("Images") },
             { id: "translate", icon: "translate", name: qsTr("Translate") },
             { id: "logging", icon: "log", name: qsTr("Logging") },
             { id: "log-viewer", icon: "terminal", name: qsTr("Log viewer") },
             { id: "events", icon: "events", name: qsTr("Events") },
             { id: "security", icon: "shield", name: qsTr("Security") },
             { id: "data", icon: "data", name: qsTr("Data") }
-        ].filter(page => page.id !== "translate" || !!pane.translator) },
+        ].filter(page => (page.id !== "translate" || !!pane.translator) &&
+            (page.id !== "images" || !!pane.imageGeneration)) },
         { heading: qsTr("Tools"), pages: [
             { id: "mcp", icon: "mcp", name: qsTr("MCP") },
             { id: "search", icon: "network", name: qsTr("Web search") },
@@ -460,6 +463,7 @@ Pane {
                                     : pane.section === "inference" ? inferencePage
                                     : pane.section === "notifications" ? notificationsPage
                                     : pane.section === "voice" && pane.voice ? voicePage
+                                    : pane.section === "images" && pane.imageGeneration ? imagesPage
                                     : pane.section === "translate" && pane.translator ? translatePage
                                     : pane.section === "appearance" ? appearancePage
                                     : pane.section === "general" ? generalPage : emptyPage
@@ -488,6 +492,15 @@ Pane {
         VoicePane {
             voice: pane.voice
             cleanupSettings: pane.cleanupSettings
+            uiScale: pane.uiScale
+        }
+    }
+
+    Component {
+        id: imagesPage
+
+        ImageSettings {
+            generation: pane.imageGeneration
             uiScale: pane.uiScale
         }
     }

@@ -34,7 +34,15 @@ struct ListingDetails {
     bool card_complete = true;
 };
 
+/** Passive image metadata read separately from repository listing claims. */
+struct ImageEvidence {
+    QString pipeline_class;
+    QString member;
+    QString architecture;
+    bool encoder = false;
+};
+
 [[nodiscard]] ListingDetails read_details(const QJsonObject &object, const RepositoryModelId &id,
-    const QString &expected_revision);
+    const QString &expected_revision, const ImageEvidence &image_evidence = {});
 
 } // namespace gloriosus::repositories::hugging_face

@@ -1,4 +1,5 @@
 #include "package_transfer.h"
+#include "package_provenance.h"
 
 #include "model_download.h"
 
@@ -119,6 +120,10 @@ void validate(const ModelPackage &package, const std::vector<ArtifactDigests> &d
             (digests[i].sha256.isEmpty() || digests[i].sha256.size() == 32) &&
             (digests[i].git_blob_sha1.isEmpty() || digests[i].git_blob_sha1.size() == 20) &&
             (!pinned || (file.bytes && !digests[i].sha256.isEmpty())), "Invalid download component.");
+        if (file.source)
+            require(safePackageMember(file.source->path) && !file.source->entry.isEmpty() &&
+                !file.source->revision.isEmpty() && file.source->sha256.size() == 32 &&
+                file.source->sha256 == digests[i].sha256, "Invalid component provenance.");
         const auto name = file.relative_path.normalized(QString::NormalizationForm_C).toCaseFolded();
         require(!members.contains(name) && !directories.contains(name), "Conflicting package destinations.");
         members.insert(name);
@@ -155,12 +160,15 @@ void save_receipt(const QString &directory, const VerifiedTransfer &verified)
     QJsonArray files;
     for (size_t i = 0; i < package.layout.files.size(); ++i) {
         const auto &file = package.layout.files[i];
-        files.append(QJsonObject{{"member", file.relative_path}, {"role", file.role},
+        QJsonObject component{{"member", file.relative_path}, {"role", file.role},
             {"bytes", QString::number(*file.bytes)},
             {"sha256", QString::fromLatin1(verified.digests[i].sha256.toHex())},
-            {"git_blob_sha1", QString::fromLatin1(verified.digests[i].git_blob_sha1.toHex())}});
+            {"git_blob_sha1", QString::fromLatin1(verified.digests[i].git_blob_sha1.toHex())}};
+        if (file.source)
+            component.insert("source", encode_source(*file.source));
+        files.append(component);
     }
-    const QJsonObject receipt{{"repository", id.model.repository.value.toString(QUuid::WithoutBraces)},
+    const QJsonObject receipt{{"version", 2}, {"repository", id.model.repository.value.toString(QUuid::WithoutBraces)},
         {"entry", id.model.entry}, {"revision", id.revision}, {"variant", id.variant},
         {"name", package.name}, {"format", package.layout.format},
         {"architecture", package.layout.architecture}, {"quantization", package.layout.quantization},
@@ -177,6 +185,52 @@ bool verified_file(const QString &path, const ModelPackageFile &file, const Arti
         {file.relative_path, {}, file.bytes ? qint64(*file.bytes) : -1, digests.sha256, digests.git_blob_sha1}, stop);
     check_stop(stop);
     return valid;
+}
+
+/** Link a managed artifact into this package's staging directory. Each installation
+ * owns its directory entry, so removing one package leaves other links valid.
+ */
+bool reuse_artifact(const TransferPaths &paths, const ModelPackageFile &file, const ArtifactDigests &digests,
+    const QString &destination, std::stop_token stop)
+{
+    if (!paths.specialist_folder.isEmpty() || digests.sha256.isEmpty() || !file.bytes ||
+        QFileInfo::exists(destination))
+        return false;
+    const auto installed = checked_path(store(paths, false), QStringLiteral("installed"), true, false);
+    auto candidates = paths.reusable_artifacts.values(digests.sha256);
+    // Older inventories have no indexed content digests. Check matching
+    // package member names and verify their actual content before reuse.
+    for (const auto &directory : QDir(installed).entryList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks)) {
+        if (!QUuid(directory).isNull())
+            candidates.append(directory + u'/' + file.relative_path);
+    }
+    QSet<QString> seen;
+    for (const auto &candidate : candidates) {
+        check_stop(stop);
+        if (seen.contains(candidate))
+            continue;
+        seen.insert(candidate);
+        QString original;
+        try {
+            original = checked_path(installed, candidate, false, false);
+        } catch (const TransferError &) {
+            continue;
+        }
+        const QFileInfo info(original);
+        if (!info.isFile() || quint64(info.size()) != *file.bytes)
+            continue;
+        std::error_code error;
+        std::filesystem::create_hard_link(std::filesystem::path(original.toStdU16String()),
+            std::filesystem::path(destination.toStdU16String()), error);
+        if (error)
+            continue;
+        if (verified_file(destination, file, digests, stop)) {
+            synchronize_directory(QFileInfo(destination).absolutePath());
+            return true;
+        }
+        require(QFile::remove(destination), "Cannot remove a mismatched staged artifact.");
+    }
+    return false;
 }
 
 void atomic_rename(const QString &from, const QString &to)
@@ -401,7 +455,7 @@ std::optional<PinnedTransfer> pinnedTransfer(const ModelPackageId &id)
 }
 
 void validateDownloadAdmission(const QString &profile, const ModelDownloadManifest &manifest,
-    const IModelRepository::DownloadPolicy &policy)
+    const IModelRepository::DownloadPolicy &policy, const QMultiHash<QByteArray, QString> &reusable_artifacts)
 {
     std::vector<ArtifactDigests> digests;
     for (const auto &source : manifest.sources) {
@@ -410,9 +464,13 @@ void validateDownloadAdmission(const QString &profile, const ModelDownloadManife
     }
     validate(manifest.package, digests, false);
     quint64 total = 0;
-    for (const auto &file : manifest.package.layout.files) {
+    for (size_t i = 0; i < manifest.package.layout.files.size(); ++i) {
+        const auto &file = manifest.package.layout.files[i];
         require(file.bytes.has_value(), "The model download size is unknown.");
-        total += *file.bytes; // validate() bounds the number and size of components.
+        // Candidates are verified and the actual staging budget is checked on
+        // the worker. They may become unavailable after this preview.
+        if (digests[i].sha256.isEmpty() || !reusable_artifacts.contains(digests[i].sha256))
+            total += *file.bytes;
     }
     const QStorageInfo storage(profile);
     require(storage.isValid() && storage.isReady() && storage.bytesAvailable() >= disk_reserve &&
@@ -427,6 +485,8 @@ QCoro::Task<VerifiedTransfer> stagePackage(TransferPaths paths, ModelDownloadMan
         result.digests.push_back({source.sha256, source.git_blob_sha1});
     validate(result.package, result.digests, !paths.specialist_folder.isEmpty());
     auto &files = result.package.layout.files;
+    for (size_t i = 0; i < files.size(); ++i)
+        files[i].artifact_sha256 = result.digests[i].sha256;
     if (!paths.specialist_folder.isEmpty()) {
         require(files.size() == 1, "Invalid specialist package layout.");
         const auto destination = checked_path(promoted(paths, !existing_only), files[0].relative_path, false, false);
@@ -448,12 +508,15 @@ QCoro::Task<VerifiedTransfer> stagePackage(TransferPaths paths, ModelDownloadMan
     quint64 received = 0;
     QNetworkAccessManager network;
     quint64 new_bytes = 0;
+    std::vector<bool> reused(files.size());
     for (size_t i = 0; i < files.size(); ++i) {
         const auto &file = files[i];
         known_total += file.bytes.value_or(0);
         all_sizes_known &= file.bytes.has_value();
         if (file.bytes) {
-            const QFileInfo completed(checked_path(payload, file.relative_path, false, false));
+            const auto destination = checked_path(payload, file.relative_path, false, true);
+            reused[i] = reuse_artifact(paths, file, result.digests[i], destination, stop);
+            const QFileInfo completed(destination);
             const QFileInfo partial(checked_path(parts, QString::number(qulonglong(i)), false, false));
             const auto occupied = quint64(std::max(completed.size(), partial.size()));
             new_bytes += *file.bytes - std::min(*file.bytes, occupied);
@@ -480,6 +543,11 @@ QCoro::Task<VerifiedTransfer> stagePackage(TransferPaths paths, ModelDownloadMan
             : QByteArray{};
 
         // An unpublished component must still agree with the newly resolved manifest.
+        if (reused[i]) {
+            received += *file.bytes;
+            progress(State::Verifying, received, total);
+            continue;
+        }
         if (QFileInfo::exists(final_file)) {
             progress(State::Verifying, received, total);
             if (!identity.isEmpty() && verified_file(final_file, file, digests, stop)) {
@@ -566,6 +634,7 @@ std::optional<VerifiedTransfer> recoverPackage(const TransferPaths &paths, const
     const auto data = read_record(checkpoint);
     require(data.size() <= max_receipt, "Invalid verified-package checkpoint.");
     const auto receipt = QJsonDocument::fromJson(data).object();
+    require(receipt.value("version").toInt(1) <= 2, "Unsupported verified-package checkpoint version.");
     require(QUuid{receipt.value("repository").toString()} == id.model.repository.value &&
         receipt.value("entry").toString() == id.model.entry &&
         receipt.value("revision").toString() == id.revision && receipt.value("variant").toString() == id.variant,
@@ -578,7 +647,7 @@ std::optional<VerifiedTransfer> recoverPackage(const TransferPaths &paths, const
         const auto bytes = component.value("bytes").toString().toULongLong(&valid);
         require(valid, "Invalid verified-package size.");
         result.package.layout.files.push_back({component.value("member").toString(),
-            component.value("role").toString(), bytes});
+            component.value("role").toString(), bytes, decode_source(component.value("source"))});
         const auto parse_hash = [&component](const char *key) {
             const auto encoded = component.value(QLatin1String(key)).toString().toLatin1();
             auto digest = QByteArray::fromHex(encoded);
@@ -586,6 +655,7 @@ std::optional<VerifiedTransfer> recoverPackage(const TransferPaths &paths, const
             return digest;
         };
         result.digests.push_back({parse_hash("sha256"), parse_hash("git_blob_sha1")});
+        result.package.layout.files.back().artifact_sha256 = result.digests.back().sha256;
     }
     validate(result.package, result.digests, false);
     for (size_t i = 0; i < result.digests.size(); ++i) {

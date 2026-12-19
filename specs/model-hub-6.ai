@@ -8,8 +8,9 @@ rather than introducing parallel services or redesigning the Hub.
 ## Discovery scope
 - Make intended use a primary query parameter alongside repository. Derive
   available purposes from functional Hub-to-runtime integrations, not from
-  every operation known to the app or every installed provider. Currently
-  only the embedded llama.cpp integration qualifies. Hide the selector when
+  every operation known to the app or every installed provider. The embedded
+  llama.cpp and stable-diffusion.cpp integrations contribute purposes when
+  available. Hide the selector when
   only one purpose is available; show an explanatory empty state when none
   is available. Future image/video/audio engines must be able to contribute
   their own purposes, formats and discovery constraints.
@@ -106,7 +107,15 @@ rather than introducing parallel services or redesigning the Hub.
   partial coverage, Retry, Load more and navigation state. Do not flash
   unassessed candidates as suitable or fan out eagerly over the whole catalog.
 - Keep existing layout, technical details, repository files and evidence UI.
-  Show optional components separately rather than as model alternatives.
+  Show each selected component, its role, origin, size and possible reuse in
+  the package plan. Component variants may share a primary model. Keep the
+  primary model and its per-component choices visible in the selector and
+  approval dialog.
+- For diffusion, distinguish architecture, package layout and dependency
+  completeness from memory feasibility. Use the provider's pinned registry
+  and validate a safetensors shard index against the planned members. Fit
+  includes all selected weights and dimension-dependent sampling and decode
+  buffers, with uncertainty shown for precision and backend conversions.
 
 ## Installation and safety
 - Revalidate revision-pinned manifest, required components, compatibility,
@@ -144,3 +153,10 @@ rather than introducing parallel services or redesigning the Hub.
   registration and build/test policy. Update architecture only as necessary.
 
 
+
+An approved plan can include same-repository artifacts and reviewed pins from
+other repositories on the same adapter. Separate source revisions and
+digests survive restart, and same-identity managed artifacts can be reused
+after verifying their content. Filesystem links have independent package
+entries so uninstalling a consumer does not unlink another consumer's copy.
+Keep legacy installers and external references readable.

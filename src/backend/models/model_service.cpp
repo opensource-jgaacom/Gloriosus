@@ -700,7 +700,7 @@ public:
             [provider](Database &db) {
                 auto rows = db.prepare(R"sql(
                     SELECT m.provider_id, m.model_id, m.enabled, m.manual, m.overrides, m.defaults, d.descriptor,
-                        l.runtime_ready, l.residency_group, l.options, i.components
+                        l.runtime_ready, l.residency_group, l.options, i.components, l.package_id
                     FROM model_config AS m LEFT JOIN model_discovery AS d USING (provider_id, model_id)
                     LEFT JOIN local_model AS l USING (provider_id, model_id)
                     LEFT JOIN installed_package AS i ON i.id = l.package_id
@@ -712,6 +712,7 @@ public:
                     if (!rows.isNull(7)) {
                         record.effective.metadata.insert("local_available", rows.integer(7) != 0 &&
                             packages::decode_references(rows.text(10)).available());
+                        record.effective.metadata.insert("installed_package", rows.text(11));
                         record.effective.metadata.insert("residency_group", rows.text(8));
                         record.effective.metadata.insert("local_load_options", catalog::decode_options(rows.text(9)));
                     }

@@ -15,6 +15,8 @@ class QSettings;
 
 namespace gloriosus {
 
+class ModelHubModel;
+
 class IEventSource;
 
 struct TranscriptCleanupSelection {
@@ -39,6 +41,7 @@ class TranscriptCleanupSettings final : public QObject {
     Q_PROPERTY(QString error READ error NOTIFY changed)
 
 public:
+    void useModelDisplayNames(ModelHubModel &hub);
     TranscriptCleanupSettings(TranscriptCleanup &service, IEventSource &events, QSettings &settings,
         QString directory, IModelHub &hub);
     QCoro::Task<void> shutdown();
@@ -63,6 +66,7 @@ signals:
     void changed();
 
 private:
+    ModelHubModel *model_names_ = nullptr;
     QCoro::Task<void> refresh();
 
     TranscriptCleanup &service_;

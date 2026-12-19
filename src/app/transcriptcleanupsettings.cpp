@@ -1,4 +1,5 @@
 #include "transcriptcleanupsettings.h"
+#include "models/modelhubmodel.h"
 
 #include <gloriosus/ieventsource.h>
 #include <gloriosus/logging.h>
@@ -61,6 +62,14 @@ QString presetLabel(const Preset &preset)
     return QCoreApplication::translate("TranscriptCleanupSettings", preset.label);
 }
 } // namespace
+
+void TranscriptCleanupSettings::useModelDisplayNames(ModelHubModel &hub)
+{
+    model_names_ = &hub;
+    connect(&hub, &ModelHubModel::displayNamesChanged, this, [this] {
+        emit changed();
+    });
+}
 
 TranscriptCleanupSettings::TranscriptCleanupSettings(TranscriptCleanup &service, IEventSource &events,
     QSettings &settings, QString directory, IModelHub &hub)
@@ -168,8 +177,12 @@ QVariantList TranscriptCleanupSettings::models() const
     QSet<QString> managed;
     for (const auto &value : presets()) {
         const auto key = QString::fromLatin1(value.key);
-        rows.append(QVariantMap{{"key", key}, {"name", presetLabel(value)}});
-        managed.insert(settings_.value(registrationKey(key)).toString());
+        const auto registration = settings_.value(registrationKey(key)).toString();
+        const auto name = model_names_
+            ? model_names_->modelDisplayName(cleanupPackage(key), model_names_->modelDisplayName(registration, presetLabel(value)))
+            : presetLabel(value);
+        rows.append(QVariantMap{{"key", key}, {"name", name}});
+        managed.insert(registration);
     }
     for (const auto &item : catalog_.models) {
         const auto key = modelKey(item.id);
@@ -181,7 +194,7 @@ QVariantList TranscriptCleanupSettings::models() const
             return row.toMap().value("key").toString() == key;
         }))
         rows.append(QVariantMap{{"key", key}, {"name", tr("Unavailable model")}});
-    return rows;
+    return model_names_ ? model_names_->namedChoices(std::move(rows), "name") : rows;
 }
 
 QString TranscriptCleanupSettings::selected() const { return settings_.value(preference).toString(); }

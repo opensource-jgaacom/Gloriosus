@@ -29,6 +29,7 @@ public:
 
     QVariantList providerTypes() const;
     QVariantList providers() const;
+    QVariantList installedDeployments() const;
     bool busy() const { return busy_; }
     QString error() const { return error_; }
     QVariantList preview() const;

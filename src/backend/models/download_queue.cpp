@@ -482,7 +482,7 @@ QCoro::Task<void> DownloadQueue::run(Job &job)
     const auto package = job.status.package;
     const auto stop = stop_.get_token();
     auto pinned = pinnedTransfer(package);
-    const TransferPaths paths{store_.root(), QFileInfo(QFileInfo(database_).absolutePath()).canonicalFilePath(),
+    TransferPaths paths{store_.root(), QFileInfo(QFileInfo(database_).absolutePath()).canonicalFilePath(),
         id, pinned ? pinned->folder : QString{}};
 
     LFLOG_DEBUG << "Checking for recoverable model package, job=" << uuid(id.value).toStdString();
@@ -513,6 +513,10 @@ QCoro::Task<void> DownloadQueue::run(Job &job)
         job.status.missing_checksums = std::ranges::any_of(manifest.sources, [](const auto &source) {
             return source.sha256.isEmpty() && source.git_blob_sha1.isEmpty();
         });
+        if (!pinned && std::ranges::any_of(manifest.sources, [](const auto &source) { return !source.sha256.isEmpty(); }))
+            paths.reusable_artifacts = co_await store_.reusableArtifacts();
+        if (stop.stop_requested())
+            co_return;
         LFLOG_DEBUG << "Starting transfer, job=" << uuid(id.value).toStdString() << " components=" << manifest.sources.size();
         accept_progress_ = true;
         const auto progress = [this, id](State state, quint64 bytes, std::optional<quint64> total) {

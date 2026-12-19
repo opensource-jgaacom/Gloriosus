@@ -1,4 +1,5 @@
 #include "package_store.h"
+#include "package_provenance.h"
 #include "../image/service.h"
 #include "hugging_face_repository.h"
 #include "package_transfer.h"
@@ -33,10 +34,14 @@ QString encode_references(const References &references)
 {
     QJsonArray files;
     for (const auto &file : references.files) {
-        QJsonObject entry{{"path", file.path}, {"role", file.component.role},
+        QJsonObject entry{{"version", 2}, {"path", file.path}, {"role", file.component.role},
             {"member", file.component.relative_path}};
+        if (!file.component.artifact_sha256.isEmpty())
+            entry.insert("sha256", QString::fromLatin1(file.component.artifact_sha256.toHex()));
         if (file.component.bytes)
             entry.insert("bytes", QString::number(*file.component.bytes));
+        if (file.component.source)
+            entry.insert("source", encode_source(*file.component.source));
         files.append(entry);
     }
     return QString::fromUtf8(QJsonDocument(files).toJson(QJsonDocument::Compact));
@@ -97,6 +102,8 @@ References decode_references(const QString &json)
         file.component.role = item.value("role").toString();
         file.component.relative_path = item.contains("member")
             ? item.value("member").toString() : QFileInfo(file.path).fileName();
+        file.component.source = decode_source(item.value("source"));
+        file.component.artifact_sha256 = QByteArray::fromHex(item.value("sha256").toString().toLatin1());
         bool has_size = false;
         const auto size = item.value("bytes").toString().toULongLong(&has_size);
         if (has_size)
@@ -172,6 +179,31 @@ QCoro::Task<std::vector<InstalledModelPackage>> Store::installedPackages() const
         }
         return result;
     });
+}
+
+QCoro::Task<QMultiHash<QByteArray, QString>> Store::reusableArtifacts() const
+{
+    const auto installed = QDir(root_).filePath(QStringLiteral("installed"));
+    co_return co_await database_task(database_path_, "read reusable model artifacts", Access::Read,
+        [installed](Database &db) {
+            QMultiHash<QByteArray, QString> artifacts;
+            auto entries = db.prepare(R"sql(
+                SELECT json_extract(f.value, '$.sha256'), json_extract(f.value, '$.path')
+                FROM installed_package p, json_each(p.components) f
+                WHERE p.origin = ?
+                    AND json_type(f.value, '$.sha256') = 'text'
+                    AND json_type(f.value, '$.path') = 'text'
+            )sql", int(InstalledModelPackage::Origin::ManagedDownload));
+            while (entries.next()) {
+                const auto encoded = entries.text(0).toLatin1();
+                const auto digest = QByteArray::fromHex(encoded);
+                const auto path = entries.text(1);
+                if (digest.size() == 32 && digest.toHex() == encoded.toLower() &&
+                    inside(installed, path) && artifacts.count(digest) < 8)
+                    artifacts.insert(digest, path.mid(installed.size() + 1));
+            }
+            return artifacts;
+        });
 }
 
 QCoro::Task<std::optional<References>> Store::resolve(InstalledPackageId id) const
@@ -392,9 +424,10 @@ public:
         auto manifest = co_await adapter->resolveDownload(package, {});
         if (manifest.package.id != package)
             throw std::invalid_argument{"The revision or package changed before installation."};
+        const auto reusable = co_await store_.reusableArtifacts();
         try {
             packages::validateDownloadAdmission(QFileInfo(store_.root()).absolutePath(), manifest,
-                adapter->downloadPolicy());
+                adapter->downloadPolicy(), reusable);
         } catch (const packages::TransferError &error) {
             LFLOG_DEBUG << "Model Hub download admission rejected: " << error.what();
             throw;
@@ -417,7 +450,7 @@ public:
         LFLOG_DEBUG << "Model Hub download admission: compatibility=" << int(fit.compatibility)
                     << ", outside budget=" << fit.out_of_scope << ", comfortable plan=" << fits
                     << ", risk acknowledged=" << risk_acknowledged;
-        if (fit.out_of_scope || fit.compatibility == Support::Unsupported || (!fits && !risk_acknowledged))
+        if (fit.installation_blocked() || fit.out_of_scope || fit.compatibility == Support::Unsupported || (!fits && !risk_acknowledged))
             throw std::invalid_argument{"The package failed download suitability revalidation."};
         co_return co_await download_queue_.enqueue(std::move(package));
     }

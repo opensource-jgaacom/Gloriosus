@@ -435,7 +435,14 @@ int main(int argc, char **argv)
     gloriosus::TranscriptModel transcript_model{voice_model, microphone, database_path,
         QDir(data).filePath("transcripts"), transcript_cleanup, cleanup_settings};
     const auto image_service = gloriosus::image_generation::make_service(database_path, executions);
-    gloriosus::ImageGenerationModel image_model{*image_service, events};
+    gloriosus::ImageGenerationModel image_model{*image_service, events, settings, QDir(data).filePath("image-projects")};
+    hub_model.configureDisplayNames(model_catalog, settings);
+    chat_model.useModelDisplayNames(hub_model);
+    workflow_model.useModelDisplayNames(hub_model);
+    translate_model.useModelDisplayNames(hub_model);
+    voice_model.useModelDisplayNames(hub_model);
+    cleanup_settings.useModelDisplayNames(hub_model);
+    image_model.useModelDisplayNames(hub_model);
     class GeneratedImageProvider final : public QQuickImageProvider {
     public:
         explicit GeneratedImageProvider(std::shared_ptr<const gloriosus::GeneratedImageBuffer> buffer)

@@ -1,6 +1,8 @@
 #include "models/hugging_face_metadata.h"
 #include "models/hugging_face_repository.h"
 #include "models/package_store.h"
+#include "image/fit_memory.h"
+#include "image/weight_metadata.h"
 
 #include <QCoreApplication>
 #include <QJsonArray>
@@ -490,11 +492,15 @@ void package_expansion()
     fixture.page(listing(old_revision, original));
     const auto details = QCoro::waitFor(adapter->details(id, {}));
     require(details.revision == old_revision && details.model.access == RepositoryModel::Access::Gated &&
-        details.packages.size() == 2 && std::ranges::any_of(details.other_format_files, [](const auto &file) {
+        details.packages.size() == 3 && std::ranges::any_of(details.other_format_files, [](const auto &file) {
             return file.relative_path == "Model-DSpark.gguf" && file.format == "auxiliary GGUF";
         }), "Packages were inferred from incomplete or auxiliary files.");
     const auto &single = details.packages.front();
-    const auto &shards = details.packages.back();
+    const auto &shards = details.packages[1];
+    const auto &text = details.packages.back();
+    require(text.id.variant.endsWith(u"#text-only") && text.layout.files.size() == 2 &&
+        text.layout.files[0].relative_path == shards.layout.files[0].relative_path,
+        "Text-only installation changed the shard group or retained the optional projector.");
     require(single.layout.files.size() == 1 && single.layout.quantization == "Q8_0" &&
         shards.layout.files.size() == 3 && shards.layout.quantization == "Q4_K_M" &&
         shards.layout.files[0].relative_path.endsWith("-00001-of-00002.gguf") &&
@@ -543,6 +549,102 @@ void package_expansion()
     fails(adapter->details(id, {}), "invalid or duplicate repository file paths");
 }
 
+void image_packages()
+{
+    namespace hf = gloriosus::repositories::hugging_face;
+    using image_generation::estimate_memory;
+    const auto fixture = [](const QString &entry, const QJsonArray &siblings) {
+        return QJsonObject{{"id", entry}, {"sha", old_revision}, {"pipeline_tag", "text-to-image"},
+            {"siblings", siblings}};
+    };
+    const ModelRepositoryId repository{QUuid::createUuid()};
+    const auto listing = [&](const QString &entry, const QJsonArray &siblings) {
+        const RepositoryModelId id{repository, entry};
+        return hf::read_details(fixture(entry, siblings), id, old_revision).details;
+    };
+
+    const auto sdxl = listing("example/sdxl", {file("checkpoints/sd_xl_base_1.0.safetensors")});
+    require(sdxl.packages.size() == 1 && sdxl.packages.front().layout.architecture == u"image-sdxl" &&
+        sdxl.packages.front().layout.files.size() == 1, "The SDXL checkpoint was not kept as a single file.");
+
+    const auto flux = listing("example/FLUX.1-schnell-GGUF", {file("diffusion_models/flux1-schnell-Q4_K.gguf")});
+    require(flux.packages.size() == 1 && flux.packages.front().layout.files.size() == 4 &&
+        std::ranges::count_if(flux.packages.front().layout.files, [](const auto &component) {
+            return component.source && component.source->sha256.size() == 32;
+        }) == 3, "The FLUX plan lost its pinned encoder or VAE sources.");
+
+    const auto qwen = listing("chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized",
+        {file("transformer/qwen-image-2.1-Q4_K_M.gguf"), file("text_encoders/Qwen3VL-8B-Instruct-Q6_K.gguf"),
+            file("text_encoders/Qwen3VL-8B-Instruct-F16.gguf"), file("loras/qwen-image-2.1-lora.safetensors")});
+    require(qwen.packages.size() >= 2 && std::ranges::all_of(qwen.packages, [](const auto &package) {
+        return package.layout.architecture == u"image-qwen-2.1" &&
+            package.layout.files.size() == 3 && package.layout.files[1].role == u"llm" &&
+            package.layout.files[2].role == u"vae";
+    }), "The Qwen encoder quantizations were treated as primary diffusion models or merged.");
+
+    Fixture remote;
+    auto adapter = make_hugging_face_repository({}, remote.transport());
+    const RepositoryModelId source{adapter->info().id, "example/Qwen-Image-2.1-GGUF"};
+    const auto metadata = fixture(source.entry, {file("diffusion_models/qwen-image-2.1-Q4_K_M.gguf")});
+    const auto json = QJsonDocument(metadata).toJson(QJsonDocument::Compact);
+    remote.page(json);
+    const auto offered = QCoro::waitFor(adapter->details(source, {}));
+    require(!offered.packages.empty(), "The Qwen 2.1 installation plan was not offered.");
+    remote.page(json);
+    const auto manifest = QCoro::waitFor(adapter->resolveDownload(offered.packages.front().id, {}));
+    require(manifest.sources.size() == 3 && manifest.sources[0].url.path().startsWith(u"/example/Qwen-Image-2.1-GGUF/resolve/") &&
+        manifest.sources[1].url.path().startsWith(u"/Qwen/Qwen3-VL-8B-Instruct-GGUF/resolve/") &&
+        manifest.sources[2].url.path().startsWith(u"/Comfy-Org/Qwen-Image-2.1/resolve/") &&
+        manifest.sources[1].sha256.size() == 32 && manifest.sources[2].sha256.size() == 32,
+        "Qwen dependencies lost their pinned source URLs or hashes during manifest resolution.");
+
+    const auto z = listing("example/Z-Image-Turbo", {file("diffusion_models/z_image_turbo-Q4_K.gguf"),
+        file("diffusion_models/z_image_bf16.safetensors"), file("text_encoders/qwen_3_4b.safetensors")});
+    require(z.packages.size() >= 2 &&
+        std::ranges::any_of(z.packages, [](const auto &package) { return package.layout.architecture == u"image-z-turbo"; }) &&
+        std::ranges::any_of(z.packages, [](const auto &package) { return package.layout.architecture == u"image-z"; }),
+        "Z-Image Turbo and base were not distinguished.");
+
+    const auto indexed = listing("example/Qwen-Image-2.1", {file("transformer/diffusion_pytorch_model.safetensors.index.json"),
+        file("transformer/diffusion_pytorch_model-00001-of-00002.safetensors"),
+        file("transformer/diffusion_pytorch_model-00002-of-00002.safetensors")});
+    require(!indexed.packages.empty() && indexed.packages.front().layout.format == u"safetensors-index" &&
+        std::ranges::count(indexed.packages.front().layout.files, QStringLiteral("weight-shard"),
+            &ModelPackageFile::role) == 2, "The safetensors index and its complete shard group were not kept together.");
+
+    const auto auxiliary = listing("example/Qwen-Image-2.1-lora", {file("text_encoders/Qwen3VL-8B-Q4_K_M.gguf"),
+        file("loras/style.safetensors"), file("vae/qwen_image_2.1_vae_bf16.safetensors")});
+    require(auxiliary.packages.empty() && !auxiliary.package_reason.isEmpty(),
+        "An auxiliary repository was offered as a runnable image model.");
+
+    const auto unknown = listing("example/unidentified", {file("transformer/diffusion_pytorch_model.safetensors")});
+    require(unknown.packages.size() == 1 && unknown.packages.front().layout.architecture == u"image-unknown",
+        "An unidentified diffusion weight was classified as compatible or discarded.");
+
+    const auto incomplete = listing("example/sd-xl", {file("unet/diffusion_pytorch_model.safetensors")});
+    require(incomplete.packages.size() == 1 && incomplete.packages.front().layout.files.size() == 1 &&
+        incomplete.packages.front().layout.files.front().role == u"denoiser",
+        "An SDXL denoiser without dependencies was treated as a full checkpoint.");
+
+    const auto large = estimate_memory(qwen.packages.front().layout, 1024, 1024);
+    const auto small = estimate_memory(qwen.packages.front().layout, 512, 512);
+    quint64 weights = 0;
+    for (const auto &component : qwen.packages.front().layout.files)
+        weights += component.bytes.value_or(0);
+    require(small && large && large->weights == weights && small->weights == weights &&
+        large->resident_and_workspace > small->resident_and_workspace,
+        "Image memory did not count every component and scale the workspace by dimensions.");
+
+    const auto header = QByteArray(R"({"model.diffusion_model.txt_in.text_norm.weight":{}})");
+    QByteArray prefix(8, '\0');
+    qToLittleEndian<quint64>(quint64(header.size()), prefix.data());
+    prefix.append(header);
+    const auto evidence = image_generation::inspect_weights(prefix);
+    require(evidence.architecture && evidence.architecture->key == u"image-qwen-2.1" &&
+        !image_generation::inspect_weights(prefix.left(12)).architecture,
+        "Bounded safetensors inspection missed Qwen 2.1 or read a truncated header.");
+}
+
 void cancellation()
 {
     std::stop_source stop;
@@ -580,6 +682,7 @@ int main(int argc, char **argv)
         runtime_discovery();
         captured_manifests();
         package_expansion();
+        image_packages();
         cancellation();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

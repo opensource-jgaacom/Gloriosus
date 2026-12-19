@@ -271,6 +271,41 @@ QCoro::Task<void> restart_case(FileServer::Mode mode, bool metadata_changed)
         "Deleted download remained in the inventory or journal.");
 }
 
+QCoro::Task<void> shared_artifacts()
+{
+    Profile profile;
+    require(co_await storage::initialize_database(profile.database), "Cannot initialize shared artifact fixture.");
+    FileServer server;
+    server.files.insert("/weights", {weights});
+    server.files.insert("/config", {config});
+    Repository *adapter = nullptr;
+    auto hub = profile.open(server, adapter);
+    const auto first = co_await hub->enqueueDownload(variant);
+    const auto original = co_await wait_state(*hub, first, State::Installed);
+    require(original.installed && original.missing_checksums,
+        "The first package must contain a component without a checksum.");
+    const packages::Store store(profile.database);
+    const auto reusable = co_await store.reusableArtifacts();
+    require(reusable.size() == 1 && reusable.contains(QCryptographicHash::hash(weights, QCryptographicHash::Sha256)),
+        "The reuse lookup must skip components without checksums and retain verified weights.");
+    const auto before = server.requests.size();
+
+    auto second_variant = variant;
+    second_variant.variant += QStringLiteral("-reuse");
+    adapter->alternate_member = QStringLiteral("different-name/weights");
+    const auto second = co_await hub->enqueueDownload(second_variant);
+    const auto shared = co_await wait_state(*hub, second, State::Installed);
+    require(shared.installed && server.requests.size() == before + 1 &&
+        server.requests.back().path == u"/config",
+        "Identical verified weights with a different package member name were transferred again.");
+
+    co_await hub->deleteDownload(*original.installed);
+    const auto remaining = co_await hub->installedPackages();
+    require(remaining.size() == 1 && remaining.front().id == *shared.installed && remaining.front().available &&
+        remaining.front().layout.files.front().artifact_sha256.size() == 32,
+        "Deleting one installation removed a component referenced by another package.");
+}
+
 QCoro::Task<void> error_cases()
 {
     Profile profile;
@@ -411,6 +446,7 @@ int main(int argc, char **argv)
         QCoro::waitFor(restart_case(FileServer::Mode::ChangeEtag, false));
         QCoro::waitFor(restart_case(FileServer::Mode::Complete, true));
         QCoro::waitFor(error_cases());
+        QCoro::waitFor(shared_artifacts());
         QCoro::waitFor(reconciliation());
         QCoro::waitFor(redirect_policy());
         QCoro::waitFor(specialist_adoption());

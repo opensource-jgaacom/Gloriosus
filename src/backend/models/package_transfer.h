@@ -3,6 +3,8 @@
 #include <gloriosus/imodelhub.h>
 #include <gloriosus/imodelrepository.h>
 
+#include <QMultiHash>
+
 #include <stdexcept>
 
 namespace gloriosus::packages {
@@ -12,6 +14,7 @@ struct TransferPaths {
     QString profile;
     ModelDownloadId job;
     QString specialist_folder; ///< A backend-defined folder, empty for repository packages.
+    QMultiHash<QByteArray, QString> reusable_artifacts; ///< Candidate paths relative to installed/.
 };
 
 struct TransferError : std::runtime_error {
@@ -38,7 +41,8 @@ struct PinnedTransfer {
 };
 
 void validateDownloadAdmission(const QString &profile, const ModelDownloadManifest &manifest,
-    const IModelRepository::DownloadPolicy &policy);
+    const IModelRepository::DownloadPolicy &policy,
+    const QMultiHash<QByteArray, QString> &reusable_artifacts = {});
 
 std::optional<PinnedTransfer> pinnedTransfer(const ModelPackageId &id);
 

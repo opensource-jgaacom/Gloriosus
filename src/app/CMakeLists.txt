@@ -50,6 +50,8 @@ qt_add_qml_module(gloriosus-ui
         qml/VoicePane.qml
         qml/TranslatePane.qml
         qml/TranscriptPane.qml
+        qml/ImageSettings.qml
+        qml/ImageStepsControl.qml
         qml/TranslateSettings.qml
         qml/WhisperDownload.qml
         qml/MicrophoneDialog.qml

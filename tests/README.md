@@ -4,9 +4,9 @@ Run `bash tests/run-all-tests.sh` from the checkout to configure, build and run 
 
 The `status_messages` test covers overlapping status handles, the three-second minimum display time and status color contrast on built-in theme backgrounds.
 
-The `model_repository` test uses offline fixtures for Hugging Face search and package metadata, and a second in-memory repository to verify dispatch. It also tests the independent video fit adapter with a frame-count workload and runs with the embedded llama provider disabled.
+The `model_repository` test uses offline fixtures for Hugging Face search and package metadata, and a second in-memory repository to verify dispatch. It also tests the independent video fit adapter with a frame-count workload and runs with the embedded llama provider disabled. Image fixtures cover checkpoint and indexed layouts, component quantizations, pinned external dependencies, auxiliary files and image-specific memory estimates.
 
-The `model_download` test uses a loopback artifact server for restart, range handling, verification, cancellation, coalescing and atomic publication. It also covers promotion recovery and adoption of existing specialist files. The conversation test exercises explicit Voice settings actions using an in-memory download service.
+The `model_download` test uses a loopback artifact server for restart, range handling, verification, cancellation, coalescing, atomic publication and digest-based reuse across installations. It also covers promotion recovery and adoption of existing specialist files. The conversation test exercises explicit Voice settings actions using an in-memory download service.
 
 The `model_hub_desktop` test opens the Hub offscreen with fake repositories, fit adapters and download jobs. It covers stale requests, provider sorts and filters, unknown and unsuitable variants, GPU and hybrid recommendations, scale and palette changes, explicit installation, restarted jobs and cancellation. It exercises Discover and Installed with no registered fit runtime. The real resident-model comparison remains in `embedded_private_inference`.
 

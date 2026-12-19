@@ -1,6 +1,8 @@
 #include "hugging_face_metadata.h"
-#include "../image/package.h"
+#include "../image/component_sources.h"
+#include "package_plan.h"
 
+#include <QCoreApplication>
 #include <QJsonArray>
 #include <QRegularExpression>
 #include <QSet>
@@ -509,49 +511,44 @@ static bool text_to_image(const RepositoryModel &model)
     });
 }
 
-static QString image_family(const QJsonObject &metadata, const RepositoryModelId &id)
+static const image_generation::Architecture *image_architecture(const QJsonObject &metadata,
+    const RepositoryModelId &id, const ImageEvidence &evidence, const QString &path = {})
 {
-    auto name = id.entry.toLower();
-    const auto base = metadata.value("cardData").toObject().value("base_model");
-    name += u' ' + base.toString().toLower();
-    for (const auto value : base.toArray())
-        name += u' ' + value.toString().toLower();
-    for (const auto &tag : tags(metadata)) {
-        if (tag.startsWith(u"base_model:"))
-            name += u' ' + tag.toLower();
+    using image_generation::identify;
+    if (path == evidence.member)
+        if (const auto *content = image_generation::architecture(evidence.architecture))
+            return content;
+    const auto *file = identify(path);
+    const auto *declared = identify(metadata.value("gguf").toObject().value("architecture").toString());
+    auto base = metadata.value("cardData").toObject().value("base_model");
+    const auto *related = identify(base.toString());
+    for (const auto value : base.toArray()) {
+        const auto *candidate = identify(value.toString());
+        if (related && candidate && related->runtime_name != candidate->runtime_name) {
+            related = nullptr;
+            break;
+        }
+        if (candidate)
+            related = candidate;
     }
-    if (name.contains(u"refiner") || name.contains(u"inpaint") || name.contains(u"kontext") ||
-        name.contains(u"controlnet") || name.contains(u"lora"))
-        return "image-unsupported";
-    if (name.contains(u"flux.1-schnell") || name.contains(u"flux1-schnell"))
-        return "image-flux-schnell";
-    if (name.contains(u"flux.1-dev") || name.contains(u"flux1-dev"))
-        return "image-flux-dev";
-    if (name.contains(u"sdxl") || name.contains(u"stable-diffusion-xl") || name.contains(u"sd_xl"))
-        return "image-sdxl";
-    if (name.contains(u"stable-diffusion-v1") || name.contains(u"stable-diffusion-1") ||
-        name.contains(u"sd-v1") || name.contains(u"sd1.5"))
-        return "image-sd1";
-    if (name.contains(u"stable-diffusion-2") || name.contains(u"stable-diffusion-v2") ||
-        name.contains(u"sd-v2"))
-        return "image-sd2";
-    return "image-unsupported";
-}
-
-static QString image_component(const QString &path)
-{
-    const auto name = path.section(u'/', -1, -1);
-    if (name.startsWith(u"clip_l") || name.startsWith(u"clip-l"))
-        return "clip-l";
-    if (name.startsWith(u"t5xxl") || name.startsWith(u"t5-xxl"))
-        return "t5-xxl";
-    if (name == u"ae.gguf" || name == u"ae.safetensors" || name.startsWith(u"vae."))
-        return "vae";
-    return {};
+    if (!related) {
+        for (const auto &tag : tags(metadata)) {
+            if (tag.startsWith(u"base_model:") && (related = identify(tag.mid(11))))
+                break;
+        }
+    }
+    const auto *named = file ? file : identify(id.entry);
+    if (declared)
+        return named && named->runtime_name == declared->runtime_name ? named : declared;
+    if (const auto *configured = identify(evidence.pipeline_class))
+        return named && named->runtime_name == configured->runtime_name ? named : configured;
+    if (related)
+        return named && named->runtime_name == related->runtime_name ? named : related;
+    return named;
 }
 
 ListingDetails read_details(const QJsonObject &object, const RepositoryModelId &id,
-    const QString &expected_revision)
+    const QString &expected_revision, const ImageEvidence &image_evidence)
 {
     ListingDetails result;
     auto &details = result.details;
@@ -576,9 +573,11 @@ ListingDetails read_details(const QJsonObject &object, const RepositoryModelId &
     static const QRegularExpression sha256{QStringLiteral("^[0-9a-fA-F]{64}$")};
     static const QRegularExpression sha1{QStringLiteral("^[0-9a-fA-F]{40}$")};
     QMap<QString, WeightFiles> weights;
-    const auto image_arch = text_to_image(details.model) ? image_family(object, id) : QString{};
+    const bool image = text_to_image(details.model);
+    const auto *repo_arch = image ? image_architecture(object, id, image_evidence) : nullptr;
     std::vector<ModelPackageFile> image_weights;
     std::vector<ModelPackageFile> image_components;
+    QMap<QString, WeightFiles> image_shards;
     QSet<QString> seen;
     std::vector<Projector> projectors;
     const auto library = object.value("library_name").toString();
@@ -589,7 +588,10 @@ ListingDetails read_details(const QJsonObject &object, const RepositoryModelId &
             throw std::runtime_error{"Hugging Face returned invalid or duplicate repository file paths."};
         seen.insert(path);
         const auto lower = path.toLower();
-        const auto format = file_format(lower);
+        auto format = file_format(lower);
+        const bool image_index = image && lower.endsWith(u".safetensors.index.json");
+        if (image_index || (image && lower.endsWith(u".sft")))
+            format = "safetensors";
         const auto lfs = file.value("lfs").toObject();
         auto bytes = count(file.value("size"));
         if (!bytes)
@@ -602,12 +604,13 @@ ListingDetails read_details(const QJsonObject &object, const RepositoryModelId &
             details.other_format_files.push_back({QStringLiteral("repository file"), path, bytes});
             continue;
         }
-        if (image_arch.isEmpty() && (format != "gguf" || library == "diffusers")) {
+        if (!image && (format != "gguf" || library == "diffusers")) {
             details.other_format_files.push_back({format, path, bytes});
             continue;
         }
         if (library == "peft" || bytes == 0) {
-            details.other_format_files.push_back({"auxiliary GGUF", path, bytes});
+            details.other_format_files.push_back({image && library == u"peft"
+                ? QStringLiteral("auxiliary image component") : QStringLiteral("auxiliary GGUF"), path, bytes});
             continue;
         }
         const auto hash = lfs.value("sha256").toString();
@@ -620,25 +623,36 @@ ListingDetails read_details(const QJsonObject &object, const RepositoryModelId &
                 result.git_blob_ids.insert(path, QByteArray::fromHex(blob.toLatin1()));
         }
 
-        const auto stem = path.chopped(5);
-        if (!image_arch.isEmpty()) {
-            if ((format != u"gguf" && format != u"safetensors") || !bytes ||
-                malformed_shard.match(stem).hasMatch()) {
-                details.other_format_files.push_back({format, path, bytes});
+        if (image) {
+            const auto stem = path.section(u'.', 0, -2);
+            if (!image_generation::supported_weight_format(lower, format)) {
+                details.other_format_files.push_back({QStringLiteral("unsupported image weights"), path, bytes});
                 continue;
             }
-            const auto role = image_component(lower);
-            if (!role.isEmpty()) {
+            const auto *arch = image_architecture(object, id, image_evidence, path);
+            const auto role = image_evidence.encoder && path == image_evidence.member ? QStringLiteral("auxiliary")
+                : image_generation::component_role(lower, repo_arch ? repo_arch : arch);
+            const bool primary = role == u"weights" || role == u"denoiser";
+            const auto part = shards.match(stem);
+            if (part.hasMatch() && primary && format == u"safetensors") {
+                auto &group = image_shards[part.captured(1)];
+                const int index = part.captured(2).toInt();
+                const int count = part.captured(3).toInt();
+                group.invalid |= index <= 0 || count > 128 || index > count ||
+                    (group.count && group.count != count) || group.parts.contains(index);
+                group.count = count;
+                group.parts.insert(index, {path, "weight-shard", bytes});
+            } else if (malformed_shard.match(stem).hasMatch() || (image_index && !primary)) {
+                details.other_format_files.push_back({QStringLiteral("unsupported sharded component"), path, bytes});
+            } else if (primary) {
+                image_weights.push_back({path, role, bytes});
+            } else if (role != u"auxiliary")
                 image_components.push_back({path, role, bytes});
-            } else if (!path.contains(u'/') && !auxiliary.match(stem).hasMatch() &&
-                !lower.contains(u"refiner") && !lower.contains(u"inpaint") &&
-                !lower.startsWith(u"diffusion_pytorch_model")) {
-                image_weights.push_back({path, image_generation::is_flux(image_arch) ? "denoiser" : "weights", bytes});
-            } else {
-                details.other_format_files.push_back({format, path, bytes});
-            }
+            else
+                details.other_format_files.push_back({QStringLiteral("auxiliary image component"), path, bytes});
             continue;
         }
+        const auto stem = path.chopped(5);
         const auto dir = directory(stem);
         const auto projector = projector_family(stem.mid(dir.size()));
         if (projector) {
@@ -668,24 +682,68 @@ ListingDetails read_details(const QJsonObject &object, const RepositoryModelId &
     }
 
     for (const auto &weights_file : image_weights) {
-        const auto stem = weights_file.relative_path.section(u'.', 0, -2);
-        ModelPackage package{{id, details.revision, weights_file.relative_path}, stem,
-            {file_format(weights_file.relative_path.toLower()), image_arch, quantization(stem), {weights_file}}};
-        if (image_generation::is_flux(image_arch)) {
-            for (const auto &role : image_generation::flux_components) {
-                if (role == u"denoiser")
-                    continue;
-                // Multiple variants of a component require an explicit choice in
-                // the repository manifest. Never silently mix arbitrary encoders.
-                if (std::ranges::count(image_components, role, &ModelPackageFile::role) == 1) {
-                    const auto component = std::ranges::find(image_components, role, &ModelPackageFile::role);
-                    package.layout.files.push_back(*component);
-                } else {
-                    package.layout.runtime_requirement = ModelPackageLayout::RuntimeRequirement::Unresolved;
+        auto primary = weights_file;
+        const auto stem = primary.relative_path.section(u'.', 0, -2);
+        const auto *arch = image_architecture(object, id, image_evidence, primary.relative_path);
+        if (arch && !arch->checkpoint)
+            primary.role = "denoiser";
+        const bool indexed = primary.relative_path.endsWith(u".safetensors.index.json");
+        auto format = file_format(primary.relative_path.toLower());
+        if (indexed)
+            format = "safetensors-index";
+        else if (format.isEmpty())
+            format = "safetensors"; // Alias with the .sft suffix.
+        ModelPackage package{{id, details.revision, primary.relative_path}, stem,
+            {format, arch ? arch->key : QStringLiteral("image-unknown"), quantization(stem), {primary}}};
+        if (indexed) {
+            const auto group = image_shards.constFind(primary.relative_path.chopped(23));
+            if (group == image_shards.cend() || group->invalid || group->parts.size() != group->count) {
+                details.other_format_files.push_back({QStringLiteral("incomplete safetensors shard index"),
+                    primary.relative_path, primary.bytes});
+                continue;
+            }
+            for (const auto &part : group->parts)
+                package.layout.files.push_back(part);
+        }
+        std::vector<std::vector<ModelPackageFile>> choices;
+        if (arch) {
+            for (const auto &role : image_generation::required_components(*arch, primary.role == u"weights")) {
+                auto &matches = choices.emplace_back();
+                for (const auto &component : image_components) {
+                    if (image_generation::component_role(component.relative_path, arch) == role)
+                        matches.push_back(component);
+                }
+                std::ranges::sort(matches, {}, &ModelPackageFile::relative_path);
+                for (const auto *known : image_generation::known_components(*arch, role)) {
+                    const auto digest = QByteArray::fromHex(known->sha256);
+                    if (std::ranges::any_of(matches, [&](const auto &file) {
+                            return result.digests.value(file.relative_path) == digest;
+                        }))
+                        continue;
+                    const auto member = QStringLiteral("dependencies/%1/%2")
+                        .arg(QString::fromLatin1(digest.toHex()), QString::fromLatin1(known->path).section(u'/', -1));
+                    matches.push_back({member, role, known->bytes,
+                        ModelPackageFile::Source{QString::fromLatin1(known->entry), QString::fromLatin1(known->revision),
+                            QString::fromLatin1(known->path), digest}});
                 }
             }
         }
-        details.packages.push_back(std::move(package));
+        auto plans = packages::component_plans(package, choices);
+        // Keep resolving IDs from existing downloads for unchanged manifests.
+        if (plans.size() == 1 && std::ranges::none_of(plans.front().layout.files,
+                [](const auto &file) { return file.source.has_value(); }))
+            plans.front().id = package.id;
+        for (auto &plan : plans)
+            details.packages.push_back(std::move(plan));
+    }
+
+    if (image && details.packages.empty()) {
+        const auto auxiliary = std::ranges::any_of(details.other_format_files, [](const auto &file) {
+            return file.format == u"auxiliary image component";
+        });
+        details.package_reason = auxiliary
+            ? QCoreApplication::translate("ModelHub", "This repository contains image components or adapters without a runnable primary model.")
+            : QCoreApplication::translate("ModelHub", "The repository has no usable image checkpoint, denoiser or complete supported shard set.");
     }
 
     QMap<QString, QSet<QString>> families;

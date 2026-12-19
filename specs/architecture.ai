@@ -109,6 +109,8 @@ MUST keep the Model Hub independent of inference runtimes and provider configura
 MUST distinguish source entry, immutable revision/variant, installed package ID and provider-scoped ModelId. Keep the existing embedded provider and bind compatible imported or downloaded GGUF packages through ILocalModelService.
 MUST keep one authoritative ordered file record per installed package in profile storage. Resolve external references in place and determine file availability independently of runtime binding and residency.
 MUST support ordered multi-component packages and runtime-defined compatibility for language, image, video and audio workloads. Hugging Face and llama.cpp are the first source and fit adapter respectively.
+MUST keep installation plan execution, integrity checking, inventory and reusable artifact lifetime independent of the inference runtime. Persist immutable member provenance and digests when available. Resolve compatibility and component roles in the corresponding provider.
+MUST disclose selected dependencies and costs before enqueue, keep artifact transfers behind the repository policy, and leave an installation unpublished until every selected component verifies. Reusing an artifact must preserve each installation's independent lifetime.
 MUST scope Discover to one repository and a purpose offered by a functional Hub-to-runtime integration. Keep purpose format constraints in the runtime integration and pushdown mappings in the repository adapter. Bound metadata requests and mark partial coverage.
 MUST keep credentials, query-scoped continuations, source metrics and immutable revision resolution in their repository adapters. Pin and bound artifact prefix and model-card inspection. A listing or recognized architecture alone cannot establish compatibility.
 MUST keep publisher and heuristic claims, their provenance and unknown values in repository results. Discovery performs no model loading or full weight transfers. Show other-format file metadata without inferring a runnable layout.
@@ -184,8 +186,11 @@ MUST bind selected files and clipboard images to the intended destination. Clipb
 [image_generation]
 MUST use an independent local text-to-image execution with memory-only source, preview and result state. Do not send prompts or results over the network or include them in inference diagnostics.
 MUST resolve required checkpoint, denoiser, encoder and VAE roles through the installed package inventory. Keep file references and provider contexts backend-local.
+MUST use the image provider's architecture registry for supported layouts, required components and workload defaults. Use passive bounded repository or artifact evidence for discovery and validate the actual model family during provider load.
+MUST keep download and installed sizes distinct from approximate peak RAM and VRAM. Account for all selected components and the image workload without applying a language-model cache estimate.
 MUST use the pinned stable-diffusion.cpp C API on a dedicated worker with shared GGML, runtime local-device discovery and backend-owned model reuse. Share substantial model-load admission with Embedded llama.
 MUST bound dimensions, keep only the latest preview, and join provider work before reporting cancellation or releasing its context.
+MUST keep private image projects in memory. Persist saved image projects only under the profile, with ordered references to lossless completed images and a versioned configuration. Opening a private image in an external viewer requires explicit confirmation before writing a temporary file.
 MUST export only an explicit completed result. Scale from the source image, use the native Save As flow, and encode with a runtime-supported explicit writer format.
 
 [workflows]

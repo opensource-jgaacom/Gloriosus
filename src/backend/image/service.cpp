@@ -1,6 +1,8 @@
 #include "service.h"
 
 #include "package.h"
+#include "fit_memory.h"
+#include "weight_metadata.h"
 #include "../execution/execution_registry.h"
 #include "../models/package_store.h"
 
@@ -8,7 +10,9 @@
 #include <gloriosus/logging.h>
 
 #include <QCoreApplication>
+#include <QFile>
 #include <QFileInfo>
+#include <QSet>
 #include <QScopeGuard>
 #include <QThreadPool>
 #include <QTimer>
@@ -33,19 +37,65 @@ QString label(const char *text)
     return QCoreApplication::translate("ImageGeneration", text);
 }
 
-QString layout_error(const ModelPackageLayout &layout)
+struct LayoutAssessment {
+    ModelPackageStatus status = ModelPackageStatus::Ready;
+    QString reason;
+};
+
+LayoutAssessment assess_layout(const ModelPackageLayout &layout)
 {
-    const auto roles = required_roles(layout.architecture);
-    if (roles.empty() || (layout.format != u"gguf" && layout.format != u"safetensors"))
-        return label("This image model family or package format is unsupported.");
+    using Status = ModelPackageStatus;
+    if (layout.architecture == u"image-unsupported")
+        return {Status::UnsupportedArchitecture, label("This installed image package has no supported architecture recorded. Reassess it in the Model Hub.")};
+    const auto *arch = architecture(layout.architecture);
+    if (!arch)
+        return {Status::UnknownArchitecture,
+            label("The diffusion weights were found, but their text-to-image architecture is unknown.")};
+    const bool indexed = layout.format == u"safetensors-index";
+    if (layout.format != u"gguf" && layout.format != u"safetensors" && !indexed)
+        return {Status::UnsupportedLayout, label("The image provider cannot load this package format.")};
+    if (layout.runtime_requirement == ModelPackageLayout::RuntimeRequirement::ExternalModification)
+        return {Status::UnsupportedLayout, label("This package requires a modified runtime.")};
+    const auto checkpoints = std::ranges::count(layout.files, QStringLiteral("weights"), &ModelPackageFile::role);
+    const auto denoisers = std::ranges::count(layout.files, QStringLiteral("denoiser"), &ModelPackageFile::role);
+    if (checkpoints + denoisers != 1 || (checkpoints && !arch->checkpoint))
+        return {Status::UnsupportedLayout, label("The image provider requires one checkpoint or standalone denoiser.")};
+    const auto roles = required_components(*arch, checkpoints != 0);
     for (const auto &role : roles) {
-        if (std::ranges::count(layout.files, role, &ModelPackageFile::role) != 1)
-            return label("Missing or ambiguous required model component: %1").arg(role);
+        if (std::ranges::count(layout.files, role, &ModelPackageFile::role) != 1) {
+            const auto component = role == u"llm" ? arch->encoders.value(0, role) : role;
+            return {Status::ComponentsRequired,
+                label("%1 requires a compatible %2 component. Check the repository files or choose a complete variant.")
+                    .arg(QString::fromLatin1(arch->runtime_name), component)};
+        }
     }
-    if (layout.files.size() != size_t(roles.size()) ||
-        layout.runtime_requirement == ModelPackageLayout::RuntimeRequirement::ExternalModification)
-        return label("This image model requires an unsupported package layout or runtime modification.");
+    const auto shards = std::ranges::count(layout.files, QStringLiteral("weight-shard"), &ModelPackageFile::role);
+    if ((indexed != (shards > 0)) || layout.files.size() != size_t(roles.size() + shards) + 1)
+        return {Status::UnsupportedLayout, label("The image provider does not support this combination of components.")};
     return {};
+}
+
+constexpr qsizetype max_index_bytes = 4 * 1024 * 1024;
+
+bool valid_shard_index(const ModelPackageLayout &layout, const QByteArray &data)
+{
+    if (data.isEmpty() || data.size() > max_index_bytes)
+        return false;
+    const auto map = QJsonDocument::fromJson(data).object().value("weight_map").toObject();
+    const auto directory = QFileInfo(layout.files.front().relative_path).path();
+    QSet<QString> shards;
+    for (const auto &file : layout.files) {
+        if (file.role == u"weight-shard" && QFileInfo(file.relative_path).path() == directory)
+            shards.insert(QFileInfo(file.relative_path).fileName());
+    }
+    QSet<QString> used;
+    for (auto it = map.begin(); it != map.end(); ++it) {
+        const auto shard = it.value().toString();
+        if (!shards.contains(shard))
+            return false;
+        used.insert(shard);
+    }
+    return !used.empty() && used == shards;
 }
 
 using Publish = std::function<void(Progress)>;
@@ -66,8 +116,8 @@ QImage copy_frame(const sd_tensor_t *tensor)
     const auto channels = sd_tensor_dim(tensor, 0);
     const auto width = sd_tensor_dim(tensor, 1);
     const auto height = sd_tensor_dim(tensor, 2);
-    if ((channels != 3 && channels != 4) || width < 1 || height < 1 || width > 1536 || height > 1536 ||
-        size_t(width * height * channels) != sd_tensor_byte_size(tensor) || !sd_tensor_data(tensor))
+    if ((channels != 3 && channels != 4) || width < 1 || height < 1 || width > max_image_side || height > max_image_side ||
+        width * height > max_image_pixels || size_t(width * height * channels) != sd_tensor_byte_size(tensor) || !sd_tensor_data(tensor))
         return {};
     return QImage(static_cast<const uchar *>(sd_tensor_data(tensor)), int(width), int(height), width * channels,
         channels == 3 ? QImage::Format_RGB888 : QImage::Format_RGBA8888).copy();
@@ -93,7 +143,8 @@ public:
             ggml_backend_dev_memory(device, &free, &total);
             const auto name = QString::fromUtf8(ggml_backend_dev_name(device));
             result.devices.push_back({name, name, type == GGML_BACKEND_DEVICE_TYPE_IGPU,
-                total ? std::optional<quint64>{total} : std::nullopt});
+                type != GGML_BACKEND_DEVICE_TYPE_CPU && total ? std::optional<quint64>{total} : std::nullopt,
+                type == GGML_BACKEND_DEVICE_TYPE_CPU});
             if (type == GGML_BACKEND_DEVICE_TYPE_CPU && total)
                 result.ram_bytes = total;
             const int priority = type == GGML_BACKEND_DEVICE_TYPE_GPU ? 3 :
@@ -129,11 +180,19 @@ public:
             const QFileInfo file(path);
             if (!file.isFile() || !file.isReadable() || file.size() <= 0 || file.canonicalFilePath().isEmpty()) {
                 unload();
-                return {.error = label("A required image model file is missing or unreadable.")};
+                return {.error = label("The required %1 file is missing or unreadable. Restore it or reinstall the model.")
+                    .arg(package.layout.files[size_t(paths.size())].role)};
             }
             paths.append(file.canonicalFilePath());
             modified.append(file.lastModified());
             sizes.append(file.size());
+        }
+
+        if (package.layout.format == u"safetensors-index") {
+            QFile index(paths.front());
+            if (!index.open(QIODevice::ReadOnly) ||
+                !valid_shard_index(package.layout, index.read(max_index_bytes + 1)))
+                return {.error = label("The weight index does not match the installed shards. Reinstall the package.")};
         }
 
         // This provider alone owns the cached context. Retain one model/device combination.
@@ -150,10 +209,12 @@ public:
                 return failure(status);
             for (qsizetype i = 0; i < paths.size(); ++i) {
                 const auto role = package.layout.files[size_t(i)].role;
-                const char *key = role == u"weights" ? "model_path" :
-                    role == u"denoiser" ? "diffusion_model_path" : role == u"clip-l" ? "clip_l_path" :
-                    role == u"t5-xxl" ? "t5xxl_path" : "vae_path";
-                const auto status = sd_opt_set_string(options.get(), key, paths[i].toUtf8().constData());
+                if (role == u"weight-shard")
+                    continue; // Resolved from the validated index under the file allowlist.
+                const auto component = std::ranges::find(components, role, &Component::role);
+                if (component == components.end())
+                    return {.error = label("Unrecognized image model component.")};
+                const auto status = sd_opt_set_string(options.get(), component->option, paths[i].toUtf8().constData());
                 if (status != SD_STATUS_OK)
                     return failure(status);
             }
@@ -179,12 +240,9 @@ public:
                 unload();
                 return failure(status);
             }
-            const auto &family = package.layout.architecture;
-            const auto expected = is_flux(family) ? QByteArrayView("Flux") :
-                family == u"image-sd1" ? QByteArrayView("SD 1.x") :
-                family == u"image-sd2" ? QByteArrayView("SD 2.x") : QByteArrayView("SDXL");
+            const auto &expected = architecture(package.layout.architecture)->runtime_name;
             const QByteArrayView detected(sd_get_model_version_name(raw));
-            if (detected != expected) {
+            if (detected != expected || !sd_ctx_supports_image_generation(raw)) {
                 unload();
                 return {.error = detected == "Unknown"
                     ? label("Could not read the image checkpoint. Check the weights and required components.")
@@ -197,10 +255,17 @@ public:
         auto options = Options(sd_img_gen_opt_create(), sd_opt_free);
         if (!options)
             return failure(SD_STATUS_OUT_OF_MEMORY);
+        auto render_size = request.size;
+        if (architecture(package.layout.architecture)->alignment == 16) {
+            if (render_size.width() == 1080)
+                render_size.setWidth(1088);
+            if (render_size.height() == 1080)
+                render_size.setHeight(1088);
+        }
         for (const auto status : {
             sd_opt_set_string(options.get(), "prompt", request.prompt.toUtf8().constData()),
-            sd_opt_set_int(options.get(), "width", request.size.width()),
-            sd_opt_set_int(options.get(), "height", request.size.height()),
+            sd_opt_set_int(options.get(), "width", render_size.width()),
+            sd_opt_set_int(options.get(), "height", render_size.height()),
             sd_opt_set_int(options.get(), "seed", -1),
             sd_opt_set_bool(options.get(), "vae_tiling.enabled", true)
         }) {
@@ -208,16 +273,24 @@ public:
                 return failure(status);
         }
 
-        if (is_flux(package.layout.architecture)) {
-            const bool schnell = package.layout.architecture == u"image-flux-schnell";
-            for (const auto status : {
-                sd_opt_set_int(options.get(), "sample.steps", schnell ? 4 : 20),
-                sd_opt_set_float(options.get(), "sample.guidance.txt_cfg", 1.0),
-                sd_opt_set_float(options.get(), "sample.guidance.distilled_guidance", schnell ? 1.0 : 3.5)
-            }) {
-                if (status != SD_STATUS_OK)
-                    return failure(status);
-            }
+        const auto &arch = *architecture(package.layout.architecture);
+        const int steps = request.steps ? request.steps : arch.steps;
+        for (const auto status : {
+            sd_opt_set_string(options.get(), "sample.method", arch.sampler),
+            sd_opt_set_int(options.get(), "sample.steps", steps),
+            sd_opt_set_float(options.get(), "sample.guidance.txt_cfg", arch.cfg),
+            sd_opt_set_float(options.get(), "sample.guidance.distilled_guidance", arch.guidance)
+        }) {
+            if (status != SD_STATUS_OK)
+                return failure(status);
+        }
+        if (arch.custom_schedule) {
+            // Fixed sigma schedule published with Qwen Image 2.1 Turbo.
+            constexpr float sigmas[]{1.f, .978453f, .95418f, .926626f, .89508f,
+                .845148f, .704534f, .414568f, 0.f};
+            const auto status = sd_opt_set_floats(options.get(), "sample.sigmas", sigmas, std::size(sigmas));
+            if (status != SD_STATUS_OK)
+                return failure(status);
         }
 
         auto *ctx = context_.get();
@@ -226,7 +299,7 @@ public:
             const ExecutionContext &execution;
             const Publish &publish;
         } data{ctx, execution, publish};
-        const int preview_interval = package.layout.architecture == u"image-flux-schnell" ? 2 : 8;
+        const int preview_interval = steps <= 8 ? 2 : 8;
         const sd_progress_options_t progress_options{false, {"vae", preview_interval, true, false}};
         auto status = sd_ctx_set_progress_callback(ctx, [](const sd_generation_progress_t *event,
             void *opaque) noexcept {
@@ -286,8 +359,14 @@ public:
         if (status != SD_STATUS_OK)
             return failure(status);
         auto image = copy_frame(sd_result_get_image(result.get(), 0));
-        if (image.isNull() || image.size() != request.size)
+        if (image.isNull() || image.size() != render_size)
             return {.error = label("The image provider returned an invalid image or could not allocate its pixels.")};
+        if (render_size != request.size) {
+            image = image.copy((render_size.width() - request.size.width()) / 2,
+                (render_size.height() - request.size.height()) / 2, request.size.width(), request.size.height());
+            if (image.isNull())
+                return failure(SD_STATUS_OUT_OF_MEMORY);
+        }
         return {.image = std::move(image)};
     }
 
@@ -357,13 +436,16 @@ public:
             const auto &family = package.layout.architecture;
             if (!family.startsWith(u"image-"))
                 continue;
-            Model model{package.id, package.name};
-            const int side = family == u"image-sd1" || family == u"image-sd2" ? 512 : 1024;
+            Model model{package.id, installed_package_label(package, packages)};
+            const auto *arch = architecture(family);
+            const int side = arch ? arch->side : 1024;
             model.defaults = {side, side};
+            model.default_steps = arch ? arch->steps : 0;
+            model.fixed_steps = arch && arch->custom_schedule;
             model.minimum = 256;
-            model.maximum = side == 512 ? 1024 : 1536;
-            model.alignment = is_flux(family) ? 16 : 8;
-            model.unavailable = layout_error(package.layout);
+            model.maximum = max_image_side;
+            model.alignment = arch ? arch->alignment : 16;
+            model.unavailable = assess_layout(package.layout).reason;
             if (model.unavailable.isEmpty() && !package.available)
                 model.unavailable = label("One or more required model files are missing.");
             if (model.unavailable.isEmpty() && devices.devices.empty())
@@ -396,12 +478,12 @@ public:
             co_return Result{.error = model->unavailable};
         if (request.device.isEmpty())
             request.device = model->default_device;
-        const auto valid_side = [&model](int size) {
-            return size >= model->minimum && size <= model->maximum && size % model->alignment == 0;
-        };
+        if (request.steps < 0 || request.steps > max_sampling_steps ||
+            (model->fixed_steps && request.steps && request.steps != model->default_steps))
+            co_return Result{.error = label("This model does not support the requested sampling step count.")};
         if (request.prompt.trimmed().isEmpty() || request.prompt.toUtf8().size() > 32768 ||
-            request.prompt.contains(QChar::Null) || !valid_side(request.size.width()) ||
-            !valid_side(request.size.height()) || !model->devices.contains(request.device))
+            request.prompt.contains(QChar::Null) || !model->supportsSize(request.size) ||
+            !model->devices.contains(request.device))
             co_return Result{.error = label("Check the prompt, generation dimensions and device.")};
 
         const auto package = co_await store_.resolveFit(request.model);
@@ -409,7 +491,7 @@ public:
             co_return Result{.cancelled = true};
         if (!package || package->local_paths.size() != qsizetype(package->layout.files.size()))
             co_return Result{.error = label("The image model or its required components are missing.")};
-        if (const auto error = layout_error(package->layout); !error.isEmpty())
+        if (const auto error = assess_layout(package->layout).reason; !error.isEmpty())
             co_return Result{.error = error};
 
         const ModelId id{{QUuid(QStringLiteral("{fa38377b-c3c5-430d-8a5e-bcadb2dfaf84}"))},
@@ -420,7 +502,7 @@ public:
         policy.storage = StoragePolicy::MemoryOnly;
         policy.suppress_content_logging = true;
         policy.budget.duration = std::chrono::hours(1);
-        policy.budget.response_bytes = 16 * 1024 * 1024;
+        policy.budget.response_bytes = quint64(max_image_pixels) * 4;
         const auto execution_id = executions_.registerExecution(std::move(policy));
         const auto retire = qScopeGuard([this, execution_id] { executions_.retire(execution_id); });
         auto lease = executions_.acquire(execution_id, id);
@@ -487,13 +569,18 @@ public:
     QString key() const override { return "stable-diffusion"; }
     std::vector<ModelDiscoveryPurpose> discoveryPurposes() const override
     {
-        return {{"image-generation", label("Image generation"), {"gguf", "safetensors"}}};
+        return {{"image-generation", label("Image generation"), {"gguf", "safetensors", "safetensors-index"}}};
     }
     QCoro::Task<ModelFitRuntime> info() const override
     {
         const auto future = QtConcurrent::run([] { return Diffusion{}.info(); });
         auto result = co_await future;
         result.discovery_purposes = discoveryPurposes();
+        const QJsonObject pixels{{"type", "integer"}, {"minimum", 256}, {"maximum", max_image_side}};
+        result.workload_parameters = {
+            {"width", label("Width (pixels)"), {}, pixels, {}, {}, Support::Supported},
+            {"height", label("Height (pixels)"), {}, pixels, {}, {}, Support::Supported}
+        };
         co_return result;
     }
     QCoro::Task<ModelFitEstimate> estimateFit(ModelFitPackage package, ModelFitRequest request,
@@ -501,28 +588,72 @@ public:
     {
         ModelFitEstimate result;
         result.device = request.device;
-        result.compatibility_reason = layout_error(package.layout);
+        const auto layout = assess_layout(package.layout);
+        result.compatibility_reason = layout.reason;
+        result.package_status = layout.status;
+        if (stop.stop_requested() || result.installation_blocked())
+            co_return result;
+        const auto &arch = *architecture(package.layout.architecture);
+        if (request.inspect_remote && package.read_prefix) {
+            const bool indexed = package.layout.format == u"safetensors-index";
+            const auto &primary = package.layout.files.front();
+            const auto prefix = co_await package.read_prefix(primary, indexed ? max_index_bytes : 1024 * 1024, stop);
+            if (stop.stop_requested())
+                co_return result;
+            if (indexed && !valid_shard_index(package.layout, prefix)) {
+                result.package_status = ModelPackageStatus::UnsupportedLayout;
+                result.inspection_retryable = prefix.isEmpty();
+                result.compatibility_reason = label("Could not verify that the safetensors index references the listed shards.");
+                co_return result;
+            }
+            if (!indexed) {
+                const auto metadata = inspect_weights(prefix);
+                if (metadata.encoder || (metadata.architecture && metadata.architecture->runtime_name != arch.runtime_name)) {
+                    result.package_status = metadata.encoder ? ModelPackageStatus::UnsupportedLayout
+                        : ModelPackageStatus::UnknownArchitecture;
+                    result.compatibility_reason = metadata.encoder
+                        ? label("The selected weight file identifies itself as a text encoder.")
+                        : label("The weight file and repository metadata disagree about the image architecture.");
+                    co_return result;
+                }
+            }
+        }
+        result.compatibility = Support::Supported;
+        result.compatibility_reason = label("The provider supports the catalog layout. The files are verified at load time.");
+
+        constexpr quint64 mib = 1024 * 1024;
+        const auto maximum = max_image_side;
+        const auto width = std::clamp(request.workload.value("width").toInt(arch.side), 256, maximum);
+        const auto height = std::clamp(request.workload.value("height").toInt(arch.side), 256, maximum);
+        const auto demand = estimate_memory(package.layout, width, height);
+        if (!demand)
+            co_return result;
+        const auto future = QtConcurrent::run([] { return Diffusion{}.info(); });
+        const auto hardware = co_await future;
         if (stop.stop_requested())
             co_return result;
-        if (!result.compatibility_reason.isEmpty()) {
-            result.compatibility = Support::Unsupported;
-            co_return result;
-        }
-        // The manifest describes a supported layout. Runtime compatibility is
-        // established only after probing the installed checkpoint.
-        quint64 bytes = 0;
-        for (const auto &file : package.layout.files) {
-            if (!file.bytes || *file.bytes > std::numeric_limits<quint64>::max() - bytes) {
-                bytes = 0;
-                break;
+        result.device = request.device.isEmpty() ? hardware.default_device : request.device;
+        result.workload = {{"width", width}, {"height", height}};
+        const auto classify = [](quint64 demand, std::optional<quint64> capacity, quint64 reserve) {
+            ModelMemoryFit fit;
+            fit.required_bytes = demand;
+            if (capacity) {
+                const auto budget = *capacity - std::min(*capacity, reserve);
+                fit.budget_bytes = budget;
+                fit.status = demand > budget ? ModelFitStatus::Exceeds
+                    : demand > budget - budget / 5 ? ModelFitStatus::Tight : ModelFitStatus::Fits;
             }
-            bytes += *file.bytes;
+            return fit;
+        };
+        result.ram = classify(demand->host_staging + demand->resident_and_workspace, hardware.ram_bytes, 2048 * mib);
+        const auto gpu = std::ranges::find(hardware.devices, result.device, &ModelFitRuntime::Device::key);
+        if (gpu != hardware.devices.end() && !gpu->cpu) {
+            result.vram = classify(demand->resident_and_workspace, gpu->vram_bytes, 512 * mib);
+            result.gpu_host_ram = classify(demand->host_staging, hardware.ram_bytes, 2048 * mib);
+            if (gpu->shared_memory)
+                result.gpu_shared_memory = classify(demand->host_staging + demand->resident_and_workspace, hardware.ram_bytes, 2048 * mib);
         }
-        if (bytes) {
-            result.ram.known_bytes = bytes;
-            result.vram.known_bytes = bytes;
-        }
-        result.memory_reason = label("Includes all component file sizes. Peak memory depends on the device, image size and other loaded models.");
+        result.memory_reason = label("Approximate peak memory based on all selected weights, transient loading, image dimensions and tiled decoding. Precision conversion and backend buffers can change actual usage.");
         co_return result;
     }
 };

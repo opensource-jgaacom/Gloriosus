@@ -1,4 +1,5 @@
 #include "translatemodel.h"
+#include "models/modelhubmodel.h"
 
 #include <gloriosus/ieventsource.h>
 #include <QBuffer>
@@ -45,6 +46,15 @@ std::optional<ModelId> model_id(const QString &key)
 }
 
 } // namespace
+
+void TranslateModel::useModelDisplayNames(ModelHubModel &hub)
+{
+    model_names_ = &hub;
+    connect(&hub, &ModelHubModel::displayNamesChanged, this, [this] {
+        emit modelsChanged();
+        emit modelChanged();
+    });
+}
 
 TranslateModel::TranslateModel(ITranslationService &service, IEventSource &events, QSettings &settings)
     : service_{service}, settings_{settings}
@@ -101,7 +111,7 @@ QVariantList TranslateModel::models() const
     QVariantList rows;
     for (const auto &model : models_)
         rows.append(QVariantMap{{"key", key(model.id)}, {"label", label(model)}});
-    return rows;
+    return model_names_ ? model_names_->namedChoices(std::move(rows)) : rows;
 }
 
 QString TranslateModel::modelKey() const { return settings_.value(model_preference).toString(); }
@@ -129,7 +139,9 @@ void TranslateModel::setModelKey(const QString &value)
 QString TranslateModel::modelLabel() const
 {
     const auto *model = selectedModel();
-    return model ? label(*model) : QString{};
+    if (!model)
+        return {};
+    return model_names_ ? model_names_->modelDisplayName(key(model->id), label(*model)) : label(*model);
 }
 
 bool TranslateModel::imageInput() const

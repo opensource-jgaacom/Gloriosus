@@ -80,6 +80,16 @@ struct ModelPackageFile {
     QString relative_path;
     QString role;
     std::optional<quint64> bytes;
+
+    /** Immutable origin of a component obtained independently of the primary package. */
+    struct Source {
+        QString entry;
+        QString revision;
+        QString path;
+        QByteArray sha256;
+    };
+    std::optional<Source> source;
+    QByteArray artifact_sha256; ///< Repository or verified content identity, when available.
 };
 
 /** @brief Format and components of a runnable package, independent of its source.
@@ -112,6 +122,7 @@ struct RepositoryModelDetails {
         std::optional<quint64> bytes;
     };
     std::vector<FormatFile> other_format_files; ///< Repository metadata only, without an inferred package.
+    QString package_reason; ///< Explanation when discovery yields no installable layout.
 };
 
 /** @brief Profile inventory entry. Backend file references stay in the store. */
@@ -124,5 +135,45 @@ struct InstalledModelPackage {
     ModelPackageLayout layout;
     bool available = false;
 };
+
+/** Display an installed package consistently across the Hub and workspaces. */
+inline QString installed_package_label(const InstalledModelPackage &package,
+    const std::vector<InstalledModelPackage> &catalog)
+{
+    const auto name = [](const InstalledModelPackage &entry) {
+        if (entry.layout.architecture.startsWith(u"image-")) {
+            if (entry.source)
+                return entry.source->model.entry.section(u'/', -1);
+            if (entry.name.isEmpty() || entry.name.contains(u'/') || entry.name.contains(u'\\') ||
+                entry.name.contains(u".safetensors", Qt::CaseInsensitive) ||
+                entry.name.endsWith(u".gguf", Qt::CaseInsensitive))
+                return entry.layout.architecture;
+        }
+        return entry.name;
+    };
+    const auto base = name(package);
+    if (!package.layout.architecture.startsWith(u"image-"))
+        return base;
+    int count = 0;
+    for (const auto &entry : catalog)
+        count += name(entry) == base;
+    if (count < 2)
+        return base;
+    const auto &quant = package.layout.quantization;
+    const auto variant = package.source ? package.source->variant : QString{};
+    // Paths and other machine identifiers stay out of the display label.
+    QString detail = quant;
+    if (detail.isEmpty() && !variant.contains(u'/') && !variant.contains(u'.') && !variant.contains(u'#'))
+        detail = variant;
+    int same_quant = 0;
+    for (const auto &entry : catalog)
+        same_quant += name(entry) == base && entry.layout.quantization == quant;
+    if (detail.isEmpty() || same_quant > 1) {
+        if (!detail.isEmpty())
+            detail += QStringLiteral(" · ");
+        detail += package.id.value.toString(QUuid::WithoutBraces).left(8);
+    }
+    return base + QStringLiteral(" · ") + detail;
+}
 
 } // namespace gloriosus

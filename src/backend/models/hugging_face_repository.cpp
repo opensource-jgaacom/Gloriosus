@@ -1,3 +1,4 @@
+#include "../image/weight_metadata.h"
 #include "hugging_face_repository.h"
 #include "hugging_face_metadata.h"
 
@@ -400,12 +401,20 @@ public:
             !hf::valid_revision(id.revision) || !hf::valid_artifact_path(file.relative_path) ||
             !file.bytes || *file.bytes < 25 || limit <= 0)
             co_return QByteArray{};
-        limit = qsizetype(std::min<quint64>(quint64(limit), *file.bytes - 1));
-        const auto key = artifact_url(id, file.relative_path);
+        const bool index = file.relative_path.endsWith(u".safetensors.index.json");
+        limit = qsizetype(std::min<quint64>(quint64(limit), *file.bytes - (index ? 0 : 1)));
+        auto key = artifact_url(id, file.relative_path);
+        if (file.source) {
+            const auto &source = *file.source;
+            if (!hf::valid_entry(source.entry) || !hf::valid_revision(source.revision) ||
+                !hf::valid_artifact_path(source.path))
+                co_return QByteArray{};
+            key = artifact_url({{id.model.repository, source.entry}, source.revision, {}}, source.path);
+        }
         for (const auto &cached : prefixes_)
             if (cached.url == key && cached.size == *file.bytes && cached.data.size() >= limit)
                 co_return cached.data.left(limit);
-        auto data = co_await read_prefix(key, *file.bytes, limit, downloadPolicy(), cancellation);
+        auto data = co_await read_prefix(key, *file.bytes, limit, downloadPolicy(), cancellation, index);
         if (!data.isEmpty()) {
             for (const auto &cached : prefixes_)
                 if (cached.url == key && cached.size == *file.bytes && cached.data.size() >= data.size())
@@ -445,8 +454,17 @@ public:
         }
         ModelDownloadManifest manifest{std::move(*found), {}};
         for (const auto &file : manifest.package.layout.files) {
-            manifest.sources.push_back({artifact_url(id, file.relative_path), listing.digests.value(file.relative_path),
-                listing.git_blob_ids.value(file.relative_path)});
+            if (file.source) {
+                const auto &source = *file.source;
+                if (!hf::valid_entry(source.entry) || !hf::valid_revision(source.revision) ||
+                    !hf::valid_artifact_path(source.path) || source.sha256.size() != 32)
+                    throw std::invalid_argument{"Invalid pinned component source."};
+                const ModelPackageId parent{{id.model.repository, source.entry}, source.revision, {}};
+                manifest.sources.push_back({artifact_url(parent, source.path), source.sha256, {}});
+            } else {
+                manifest.sources.push_back({artifact_url(id, file.relative_path), listing.digests.value(file.relative_path),
+                    listing.git_blob_ids.value(file.relative_path)});
+            }
         }
         check_cancelled(cancellation);
         co_return manifest;
@@ -505,6 +523,45 @@ private:
             throw std::runtime_error{"Hugging Face returned invalid model metadata."};
         auto listing = hf::read_details(response.first.object(), id, revision);
         check_cancelled(cancellation);
+        hf::ImageEvidence image_evidence;
+        // Pipeline config is a bounded hint for listings without a recognized family.
+        if (inspect_documents_ && std::ranges::any_of(listing.details.packages, [](const auto &package) {
+                return package.layout.architecture == u"image-unknown";
+            })) {
+            const auto &files = listing.details.other_format_files;
+            auto config = std::ranges::find(files, QStringLiteral("model_index.json"),
+                &RepositoryModelDetails::FormatFile::relative_path);
+            if (config == files.end())
+                config = std::ranges::find(files, QStringLiteral("transformer/config.json"),
+                    &RepositoryModelDetails::FormatFile::relative_path);
+            if (config != files.end() && config->bytes && *config->bytes <= 64 * 1024) {
+                const auto url = artifact_url({id, listing.details.revision, {}}, config->relative_path);
+                const auto data = co_await read_prefix(url, *config->bytes, 64 * 1024, downloadPolicy(), cancellation, true);
+                check_cancelled(cancellation);
+                const auto type = QJsonDocument::fromJson(data).object().value("_class_name").toString();
+                if (!type.isEmpty()) {
+                    image_evidence.pipeline_class = type.left(128);
+                    listing = hf::read_details(response.first.object(), id, revision, image_evidence);
+                }
+            }
+        }
+        // A selected listing with a single unidentified primary can be
+        // resolved from its passive header without probing every quantization.
+        if (inspect_documents_ && listing.details.packages.size() == 1) {
+            const auto &package = listing.details.packages.front();
+            if (package.layout.architecture == u"image-unknown" && package.layout.format != u"safetensors-index") {
+                const auto prefix = co_await artifactPrefix(package.id, package.layout.files.front(), 1024 * 1024, cancellation);
+                check_cancelled(cancellation);
+                const auto evidence = image_generation::inspect_weights(prefix);
+                if (evidence.architecture || evidence.encoder) {
+                    image_evidence.member = package.layout.files.front().relative_path;
+                    if (evidence.architecture)
+                        image_evidence.architecture = evidence.architecture->key;
+                    image_evidence.encoder = evidence.encoder;
+                    listing = hf::read_details(response.first.object(), id, revision, image_evidence);
+                }
+            }
+        }
         hf::CardFacts facts;
         if (listing.card && !listing.details.packages.empty() && inspect_documents_) {
             const auto card_url = artifact_url({id, listing.details.revision, {}}, listing.card->relative_path);
@@ -527,15 +584,43 @@ private:
         } else if (listing.runtime_modification_files) {
             facts.requirement = ModelPackageLayout::RuntimeRequirement::Unresolved;
         }
+        std::vector<ModelPackage> optional_plans;
         for (auto &package : listing.details.packages) {
+            if (package.layout.architecture.startsWith(u"image-")) {
+                if (facts.requirement == ModelPackageLayout::RuntimeRequirement::ExternalModification)
+                    package.layout.runtime_requirement = facts.requirement;
+                continue;
+            }
             if (facts.optional_projector && facts.requirement == ModelPackageLayout::RuntimeRequirement::None) {
+                // Keep the historical text-only ID. The companion plan retains
+                // the already-associated projector for multimodal workloads.
+                if (std::ranges::any_of(package.layout.files, [](const auto &file) { return file.role == u"projector"; })) {
+                    auto with_projector = package;
+                    with_projector.id.variant += QStringLiteral("#projector");
+                    with_projector.name += QCoreApplication::translate("ModelHub", " · with projector");
+                    optional_plans.push_back(std::move(with_projector));
+                }
                 std::erase_if(package.layout.files, [](const auto &file) { return file.role == u"projector"; });
                 package.layout.runtime_requirement = ModelPackageLayout::RuntimeRequirement::None;
+            } else if (facts.requirement == ModelPackageLayout::RuntimeRequirement::None &&
+                package.layout.runtime_requirement == ModelPackageLayout::RuntimeRequirement::None &&
+                facts.projector_type.isEmpty() &&
+                std::ranges::any_of(package.layout.files, [](const auto &file) { return file.role == u"projector"; })) {
+                auto text = package;
+                text.id.variant += QStringLiteral("#text-only");
+                text.name += QCoreApplication::translate("ModelHub", " · text only");
+                std::erase_if(text.layout.files, [](const auto &file) { return file.role == u"projector"; });
+                optional_plans.push_back(std::move(text));
             }
             if (facts.requirement != ModelPackageLayout::RuntimeRequirement::None)
                 package.layout.runtime_requirement = facts.requirement;
             package.layout.required_projector_type = facts.projector_type;
         }
+        for (auto &plan : optional_plans)
+            listing.details.packages.push_back(std::move(plan));
+        for (auto &package : listing.details.packages)
+            for (auto &file : package.layout.files)
+                file.artifact_sha256 = file.source ? file.source->sha256 : listing.digests.value(file.relative_path);
         LFLOG_DEBUG << "Hugging Face manifest assessed " << listing.details.packages.size()
                     << " complete variants, card requirement=" << int(facts.requirement)
                     << ", card complete=" << listing.card_complete

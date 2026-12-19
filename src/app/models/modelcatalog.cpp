@@ -279,6 +279,27 @@ ModelCatalog::ModelCatalog(IModelService &service, IEventSource &events) : servi
     refresh();
 }
 
+QVariantList ModelCatalog::installedDeployments() const
+{
+    QVariantList result;
+    for (const auto &row : rows_) {
+        const auto &model = row.model.effective;
+        const auto *provider = findProvider(model.id.provider);
+        if (!provider)
+            continue;
+        const auto provider_id = provider->id.value.toString(QUuid::WithoutBraces);
+        const bool embedded = provider->type == QLatin1String(embedded_llama_type);
+        result.append(QVariantMap{
+            {"key", provider_id + u'/' + model.id.model},
+            {"name", model.name.isEmpty() ? model.id.model : model.name},
+            {"package", embedded ? model.metadata.value("installed_package").toString() : QString{}},
+            {"sourceKey", embedded ? QStringLiteral("embedded") : provider_id},
+            {"source", provider->name},
+            {"enabled", row.model.config.enabled && row.provider_enabled}});
+    }
+    return result;
+}
+
 ModelCatalog::~ModelCatalog()
 {
     stop();

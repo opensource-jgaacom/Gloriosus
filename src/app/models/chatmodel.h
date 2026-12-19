@@ -16,6 +16,8 @@ class QSettings;
 
 namespace gloriosus {
 
+class ModelHubModel;
+
 /** The selected transcript is a projection of backend state. Drafts are local UI state. */
 class ChatModel final : public QAbstractListModel {
     Q_OBJECT
@@ -41,12 +43,13 @@ class ChatModel final : public QAbstractListModel {
     Q_PROPERTY(bool speechAvailable READ speechAvailable CONSTANT FINAL)
 
 public:
+    void useModelDisplayNames(ModelHubModel &hub);
     ChatModel(IConversationService &conversations, IModelService &models, IEventSource &events,
               IPromptService *prompts = nullptr, QSettings *profile = nullptr, bool workflow = false);
     QCoro::Task<void> shutdown();
 
     QVariantList chats() const { return chats_; }
-    QVariantList models() const { return models_; }
+    QVariantList models() const;
     QString currentChat() const;
     QString currentModel() const;
     QVariantMap chatSettings() const { return chat_settings_; }
@@ -132,6 +135,7 @@ signals:
     void errorChanged();
 
 private:
+    ModelHubModel *model_names_ = nullptr;
     QCoro::Task<void> checkTranscriptHandoff(ConversationId id, QString text, bool private_source,
         bool confirmed, quint64 generation);
     struct Row {

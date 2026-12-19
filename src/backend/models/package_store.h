@@ -1,5 +1,7 @@
 #pragma once
 
+#include <QMultiHash>
+
 #include <gloriosus/imodelhub.h>
 #include <gloriosus/imodelrepository.h>
 #include <gloriosus/ilocalmodelruntime.h>
@@ -44,6 +46,7 @@ public:
     explicit Store(QString database_path);
 
     [[nodiscard]] QCoro::Task<std::vector<InstalledModelPackage>> installedPackages() const;
+    [[nodiscard]] QCoro::Task<QMultiHash<QByteArray, QString>> reusableArtifacts() const;
     [[nodiscard]] QCoro::Task<std::optional<References>> resolve(InstalledPackageId id) const;
     [[nodiscard]] QCoro::Task<std::optional<ModelFitPackage>> resolveFit(InstalledPackageId id) const;
 

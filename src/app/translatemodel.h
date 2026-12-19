@@ -10,6 +10,8 @@ class QSettings;
 
 namespace gloriosus {
 
+class ModelHubModel;
+
 class IEventSource;
 
 /** @brief Preferences and in-memory state for the Translate workspace. */
@@ -34,6 +36,7 @@ class TranslateModel final : public QObject {
     Q_PROPERTY(bool translating READ translating NOTIFY busyChanged FINAL)
 
 public:
+    void useModelDisplayNames(ModelHubModel &hub);
     TranslateModel(ITranslationService &service, IEventSource &events, QSettings &settings);
     QCoro::Task<void> shutdown();
 
@@ -75,6 +78,7 @@ signals:
     void busyChanged();
 
 private:
+    ModelHubModel *model_names_ = nullptr;
     const translation::Model *selectedModel() const;
     QVariantList languageRows(bool enabled_only) const;
     QCoro::Task<void> refresh();

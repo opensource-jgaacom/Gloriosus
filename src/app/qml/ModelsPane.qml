@@ -8,6 +8,7 @@ Pane {
     id: pane
 
     required property ModelCatalog catalog
+    property ModelHubModel hub
     required property real uiScale
 
     readonly property bool compact: availableWidth < 690 * uiScale
@@ -472,7 +473,8 @@ Pane {
 
                                     Label {
                                         Layout.fillWidth: true
-                                        text: variant.item.name
+                                        text: pane.hub?.displayNames[pane.providerId + "/" + variant.item.nativeId]
+                                            ?? variant.item.name
                                         textFormat: Text.PlainText
                                         elide: Text.ElideRight
                                     }

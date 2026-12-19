@@ -553,6 +553,7 @@ ApplicationWindow {
                 searchModel: window.searchModel
                 modelHub: window.modelHubModel
                 translator: window.translateModel
+                imageGeneration: window.imageGenerationModel
                 voice: window.voiceModel
                 cleanupSettings: window.transcriptCleanupSettings
                 approvals: window.approvalModel
@@ -604,6 +605,7 @@ ApplicationWindow {
                     objectName: "pane-models"
                     uiScale: window.uiScale
                     catalog: window.modelCatalog
+                    hub: window.modelHubModel
                 }
 
                 logViewerPage: LogPane {

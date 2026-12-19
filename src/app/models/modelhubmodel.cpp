@@ -1,4 +1,6 @@
 #include "modelhubmodel.h"
+#include "modelcatalog.h"
+#include <QSettings>
 #include "statusmessages.h"
 
 #include <gloriosus/ieventsource.h>
@@ -151,12 +153,37 @@ std::optional<quint64> total(const ModelPackageLayout &layout)
     return layout.files.empty() ? std::nullopt : std::optional{size};
 }
 
-QVariantList files(const ModelPackageLayout &layout)
+bool reusable(const ModelPackageFile &file, const std::vector<InstalledModelPackage> &installed)
+{
+    return !file.artifact_sha256.isEmpty() && std::ranges::any_of(installed, [&](const auto &package) {
+        return package.available && package.origin == InstalledModelPackage::Origin::ManagedDownload &&
+            std::ranges::any_of(package.layout.files, [&](const auto &member) {
+                return member.artifact_sha256 == file.artifact_sha256 && member.bytes == file.bytes;
+            });
+    });
+}
+
+QVariantList files(const ModelPackageLayout &layout, const std::vector<InstalledModelPackage> &installed = {})
 {
     QVariantList list;
     for (const auto &file : layout.files)
-        list.push_back(QVariantMap{{"name", file.relative_path}, {"size", size_text(file.bytes)}, {"role", file.role}});
+        list.push_back(QVariantMap{{"name", file.source ? file.source->path : file.relative_path},
+            {"size", size_text(file.bytes)}, {"role", file.role},
+            {"source", file.source ? file.source->entry : QString{}},
+            {"revision", file.source ? file.source->revision : QString{}}, {"reuse", reusable(file, installed)}});
     return list;
+}
+
+std::optional<quint64> additional_bytes(const ModelPackageLayout &layout,
+    const std::vector<InstalledModelPackage> &installed)
+{
+    auto bytes = total(layout);
+    if (bytes) {
+        for (const auto &file : layout.files)
+            if (file.bytes && reusable(file, installed))
+                *bytes -= *file.bytes;
+    }
+    return bytes;
 }
 
 QString plain(const QString &description)
@@ -287,7 +314,9 @@ bool feasible(const ModelMemoryFit &fit)
 
 int placement(const ModelFitEstimate &fit)
 {
-    if (fit.out_of_scope || fit.compatibility == Support::Unsupported)
+    if (fit.out_of_scope || fit.compatibility == Support::Unsupported ||
+        fit.package_status == ModelPackageStatus::UnsupportedLayout ||
+        fit.package_status == ModelPackageStatus::UnsupportedArchitecture)
         return 0;
     if (fit.compatibility == Support::Supported) {
         if (feasible(fit.vram) && fit.gpu_host_ram && feasible(*fit.gpu_host_ram) &&
@@ -319,6 +348,8 @@ QString install_risk(const ModelFitEstimate &fit)
 
 QString plan(const ModelFitEstimate &fit)
 {
+    if (fit.installation_blocked() && !fit.compatibility_reason.isEmpty())
+        return fit.compatibility_reason;
     switch (placement(fit)) {
     case 4: return Tr::tr("Full GPU");
     case 3: return Tr::tr("Hybrid CPU and GPU");
@@ -396,10 +427,10 @@ QVariantMap fit_details(const ModelFitEstimate &fit, const ModelFitRuntime *runt
         confidence = Tr::tr("The estimated demand or a conservative lower bound exceeds the available budgets.");
     else if (fit.ram.status == ModelFitStatus::Unavailable && fit.vram.status == ModelFitStatus::Unavailable)
         confidence = Tr::tr("This runtime or device is unavailable for assessment.");
+    else if (!fit.memory_reason.isEmpty())
+        confidence = fit.memory_reason;
     else if (placement(fit) == 1) {
-        if (!fit.memory_reason.isEmpty())
-            confidence = fit.memory_reason;
-        else if (feasible(fit.ram))
+        if (feasible(fit.ram))
             confidence = Tr::tr("The estimated CPU memory fits the budget. Runtime compatibility is still unconfirmed.");
         else
             confidence = Tr::tr("Available metadata or device information is insufficient to confirm a placement.");
@@ -442,7 +473,7 @@ ModelHubModel::ModelHubModel(IModelHub &hub, IEventSource &events, Launcher laun
     snapshot_timer_.setSingleShot(true);
     snapshot_timer_.setInterval(100);
     connect(&snapshot_timer_, &QTimer::timeout, this, [this] {
-        if (active_ && !snapshot_busy_)
+        if ((active_ || name_settings_) && !closing_ && !snapshot_busy_)
             track(refreshSnapshots());
     });
     connect(&events, &IEventSource::eventReceived, this, [this](const BackendEvent &event) {
@@ -452,6 +483,116 @@ ModelHubModel::ModelHubModel(IModelHub &hub, IEventSource &events, Launcher laun
         invalidateSnapshots(installed != nullptr,
                             std::holds_alternative<BackendEvent::ModelDownloadChanged>(event.payload));
     });
+}
+
+void ModelHubModel::configureDisplayNames(ModelCatalog &catalog, QSettings &settings)
+{
+    catalog_ = &catalog;
+    name_settings_ = &settings;
+    custom_names_ = settings.value("models/customNames").toMap();
+    connect(&catalog, &ModelCatalog::catalogChanged, this, &ModelHubModel::updateDisplayNames);
+    updateDisplayNames();
+    invalidateSnapshots(true, false);
+}
+
+QString ModelHubModel::modelDisplayName(const QString &id, const QString &fallback) const
+{
+    return display_names_.value(id, fallback).toString();
+}
+
+QString ModelHubModel::modelDisplayName(const ModelPackageId &id, const QString &fallback) const
+{
+    const auto package = std::ranges::find_if(installed_, [&id](const auto &item) {
+        return item.source && *item.source == id;
+    });
+    return package == installed_.end() ? fallback : packageDisplayName(*package);
+}
+
+QVariantList ModelHubModel::namedChoices(QVariantList rows, const char *role) const
+{
+    for (auto &value : rows) {
+        auto row = value.toMap();
+        const auto name = display_names_.constFind(row.value("key").toString());
+        if (name != display_names_.cend()) {
+            row.insert(QLatin1String(role), *name);
+            value = std::move(row);
+        }
+    }
+    return rows;
+}
+
+bool ModelHubModel::saveDisplayName(const QString &id, const QString &name)
+{
+    if (!name_settings_ || !display_names_.contains(id) || tab_ != Installed || id != selectedKey())
+        return false;
+    auto names = custom_names_;
+    const auto trimmed = name.trimmed();
+    if (trimmed.isEmpty())
+        names.remove(id);
+    else
+        names.insert(id, trimmed);
+    name_settings_->setValue("models/customNames", names);
+    name_settings_->sync();
+    if (name_settings_->status() != QSettings::NoError) {
+        name_settings_->setValue("models/customNames", custom_names_);
+        displayError(tr("Could not save the model name."));
+        return false;
+    }
+    custom_names_ = std::move(names);
+    displayError({});
+    updateDisplayNames();
+    return true;
+}
+
+QString ModelHubModel::packageDisplayName(const InstalledModelPackage &package) const
+{
+    return modelDisplayName(key(package.id.value), installed_package_label(package, installed_));
+}
+
+void ModelHubModel::updateDisplayNames()
+{
+    if (closing_)
+        return;
+    deployments_ = catalog_ ? catalog_->installedDeployments() : QVariantList{};
+    QSet<QString> sources;
+    for (const auto &value : deployments_)
+        sources.insert(value.toMap().value("sourceKey").toString());
+    const auto packageSource = [this](const InstalledModelPackage &package) {
+        if (package.layout.architecture.startsWith(u"image-"))
+            return std::pair{QStringLiteral("image"), tr("Embedded image generation")};
+        if (package.layout.architecture.contains(u"whisper", Qt::CaseInsensitive))
+            return std::pair{QStringLiteral("whisper"), tr("Embedded Whisper")};
+        return std::pair{QStringLiteral("embedded"), tr("Embedded llama")};
+    };
+    for (const auto &package : installed_)
+        sources.insert(packageSource(package).first);
+    const auto label = [this, show_source = sources.size() > 1](const QString &id, const QString &base,
+                                                               const QString &source) {
+        const auto name = custom_names_.value(id, base).toString();
+        return show_source ? tr("%1 · %2").arg(name, source) : name;
+    };
+
+    QVariantMap names;
+    for (const auto &package : installed_) {
+        const auto id = key(package.id.value);
+        names.insert(id, label(id, installed_package_label(package, installed_), packageSource(package).second));
+    }
+    for (const auto &value : deployments_) {
+        const auto row = value.toMap();
+        const auto id = row.value("key").toString();
+        const auto package = names.constFind(row.value("package").toString());
+        const auto display = package == names.cend()
+            ? label(id, row.value("name").toString(), row.value("source").toString()) : package->toString();
+        names.insert(id, display);
+    }
+    const bool changed = display_names_ != names;
+    display_names_ = std::move(names);
+    if (tab_ == Installed) {
+        updateRows();
+        emit detailChanged();
+    }
+    if (changed)
+        emit displayNamesChanged();
 }
 
 ModelHubModel::~ModelHubModel()
@@ -489,6 +630,8 @@ void ModelHubModel::setActive(bool active)
         fit_stop_.request_stop();
         search_busy_ = detail_busy_ = fit_busy_ = false;
         snapshot_timer_.stop();
+        if (!closing_ && name_settings_ && installed_dirty_ && !snapshot_busy_)
+            snapshot_timer_.start();
         return;
     }
     pump();
@@ -1117,12 +1260,20 @@ void ModelHubModel::updateRows()
         }
     } else if (tab_ == Installed) {
         for (const auto &row : installed_)
-            next.append(QVariantMap{{"key", key(row.id.value)}, {"label", row.name},
+            next.append(QVariantMap{{"key", key(row.id.value)}, {"label", packageDisplayName(row)},
                 {"summary", QVariantMap{{"deleteKey", row.origin == InstalledModelPackage::Origin::ManagedDownload
                         && deletable.contains(row.id.value) ? key(row.id.value) : QString{}},
                     {"tone", row.available ? int(Status::Success) : int(Status::Error)},
                     {"state", row.available ? tr("Installed") : tr("Files unavailable")}}},
                 {"subtitle", QStringList{row.layout.format.toUpper(), size_text(total(row.layout))}.join(tr(" · "))}});
+        for (const auto &value : deployments_) {
+            const auto row = value.toMap();
+            if (!row.value("package").toString().isEmpty())
+                continue;
+            const auto id = row.value("key").toString();
+            next.append(QVariantMap{{"key", id}, {"label", display_names_.value(id)}, {"subtitle", QString{}},
+                {"summary", QVariantMap{{"state", row.value("enabled").toBool() ? QString{} : tr("Disabled")}}}});
+        }
     } else {
         for (const auto &row : downloads_) {
             auto summary = transferSummary(row);
@@ -1189,7 +1340,7 @@ void ModelHubModel::invalidateSnapshots(bool installed, bool downloads)
         return;
     installed_dirty_ |= installed;
     downloads_dirty_ |= downloads;
-    if (active_ && !snapshot_busy_ && !snapshot_timer_.isActive())
+    if (!closing_ && (active_ || (name_settings_ && installed)) && !snapshot_busy_ && !snapshot_timer_.isActive())
         snapshot_timer_.start();
 }
 
@@ -1198,7 +1349,7 @@ QCoro::Task<void> ModelHubModel::refreshSnapshots()
     LFLOG_TRACE << "Model Hub refreshSnapshots";
     snapshot_busy_ = true;
     const auto installed = std::exchange(installed_dirty_, false);
-    const auto downloads = std::exchange(downloads_dirty_, false);
+    const auto downloads = active_ && std::exchange(downloads_dirty_, false);
     snapshot_error_.clear();
     try {
         if (installed) {
@@ -1223,6 +1374,8 @@ QCoro::Task<void> ModelHubModel::refreshSnapshots()
                 mark_changes(installed_, snapshot);
                 mark_changes(snapshot, installed_);
                 installed_ = std::move(snapshot);
+                if (name_settings_)
+                    updateDisplayNames();
                 for (const auto &entry : changed) {
                     inspecting_.take(entry).request_stop();
                     auto preview = previews_.find(entry);
@@ -1266,9 +1419,9 @@ QCoro::Task<void> ModelHubModel::refreshSnapshots()
     if (active_) {
         updateRows();
         emit detailChanged();
-        if (installed_dirty_ || downloads_dirty_)
-            snapshot_timer_.start();
     }
+    if (!closing_ && ((active_ && downloads_dirty_) || ((active_ || name_settings_) && installed_dirty_)))
+        snapshot_timer_.start();
 }
 
 const InstalledModelPackage *ModelHubModel::selectedInstalled() const
@@ -1609,17 +1762,22 @@ void ModelHubModel::copyModelCard(const QString &entry, const QString &variant)
         }
     } else if (tab_ == Installed) {
         const auto model = std::ranges::find(installed_, InstalledPackageId{QUuid{entry}}, &InstalledModelPackage::id);
-        if (model == installed_.end())
-            return;
-        name = model->name;
-        if (model->source) {
-            webpage = packagePage(model->source->model);
-            field(tr("Model ID"), model->source->model.entry);
-            field(tr("Variant"), model->source->variant);
-            field(tr("Revision"), model->source->revision);
+        if (model != installed_.end()) {
+            name = packageDisplayName(*model);
+            if (model->source) {
+                webpage = packagePage(model->source->model);
+                field(tr("Model ID"), model->source->model.entry);
+                field(tr("Variant"), model->source->variant);
+                field(tr("Revision"), model->source->revision);
+            }
+            packageFields(model->layout);
+            field(tr("Status"), model->available ? tr("Installed") : tr("Files unavailable"));
+        } else {
+            name = modelDisplayName(entry, {});
+            if (name.isEmpty())
+                return;
+            field(tr("Model ID"), entry.section(u'/', 1));
         }
-        packageFields(model->layout);
-        field(tr("Status"), model->available ? tr("Installed") : tr("Files unavailable"));
     } else {
         const auto job = std::ranges::find(downloads_, ModelDownloadId{QUuid{entry}}, &ModelDownloadStatus::id);
         if (job == downloads_.end())
@@ -1867,6 +2025,9 @@ QVariantMap ModelHubModel::presentation(const RepositoryModel &row) const
 
 QString ModelHubModel::quickFit(const RepositoryModel &row, std::optional<quint64> package_size) const
 {
+    if (purpose_ == u"image-generation")
+        return package_size ? tr("Selected package size · %1").arg(size_text(package_size))
+                            : tr("Open variants to check image components and memory.");
     const auto *runtime = currentRuntime();
     if (!runtime || !runtime->default_ram_budget_bytes || !runtime->ram_bytes)
         return tr("RAM budget unavailable");
@@ -1900,8 +2061,13 @@ QVariantMap ModelHubModel::card(const RepositoryModel &row) const
         return map;
     }
     map.insert("reason", cached->error);
-    if (!cached->details || cached->details->packages.empty())
+    if (!cached->details)
         return map;
+    if (cached->details->packages.empty()) {
+        if (cached->error.isEmpty())
+            map.insert("reason", cached->details->package_reason);
+        return map;
+    }
     const auto &details = *cached->details;
     QHash<QString, int> counts;
     for (const auto &package : details.packages)
@@ -1912,7 +2078,7 @@ QVariantMap ModelHubModel::card(const RepositoryModel &row) const
         const auto fit = cached->fits.value(best);
         if (cached->error.isEmpty() && cached->fits.contains(best)) {
             auto reason = fit.compatibility_reason;
-            if (placement(fit) == 1 && !fit.memory_reason.isEmpty())
+            if (reason.isEmpty() && placement(fit) == 1 && !fit.memory_reason.isEmpty())
                 reason = fit.memory_reason;
             if (reason.isEmpty() || (fit.out_of_scope && fit.compatibility != Support::Unsupported))
                 reason = plan(fit);
@@ -1942,11 +2108,13 @@ QVariantMap ModelHubModel::card(const RepositoryModel &row) const
         choice.insert("tooltip", tip.join(u'\n'));
         choice.insert("variant", variant);
         const auto &quant = package.layout.quantization;
-        choice.insert("name", quant.isEmpty() || counts.value(quant) > 1 ? variant : quant);
+        choice.insert("name", quant.isEmpty() || counts.value(quant) > 1 ? package.name : quant);
+        choice.insert("files", files(package.layout, installed_));
+        choice.insert("additional", size_text(additional_bytes(package.layout, installed_)));
         choice.insert("size", size_text(size));
         choice.insert("display", tr("%1 · %2").arg(choice.value("name").toString(), size_text(size)));
         choice.insert("recommended", variant == best && rank >= 2 && size.has_value());
-        choice.insert("possible", checked && rank && size.has_value());
+        choice.insert("possible", checked && rank && !fit.installation_blocked() && size.has_value());
         if (!checked)
             choice.insert("quickFit", quickFit(row, size));
         choice.insert("plan", plan(fit));
@@ -2112,6 +2280,7 @@ QVariantMap ModelHubModel::detail() const
             technical << tr("%1 active parameters").arg(QLocale().toString(*model.active_parameters));
         result.insert("technical", technical);
         result.insert("revision", details_->revision);
+        result.insert("packageReason", details_->package_reason);
         auto info = metrics(model);
         info.append(claims(model));
         result.insert("facts", info);
@@ -2127,9 +2296,13 @@ QVariantMap ModelHubModel::detail() const
         result.insert("hiddenVariants", int(details_->packages.size()) - int(variants().size()));
         if (const auto *package = packageForKey(selectedVariant())) {
             result.insert(packageAction(*package));
-            result.insert("possible", fits_.contains(package->id.variant) && placement(fits_.value(package->id.variant)) > 0 && total(package->layout).has_value());
+            const auto fit = fits_.value(package->id.variant);
+            result.insert("possible", fits_.contains(package->id.variant) && !fit.installation_blocked() &&
+                placement(fit) > 0 && total(package->layout).has_value());
+            result.insert("architecture", package->layout.architecture);
             result.insert("total", size_text(total(package->layout)));
-            result.insert("files", files(package->layout));
+            result.insert("files", files(package->layout, installed_));
+            result.insert("additional", size_text(additional_bytes(package->layout, installed_)));
             result.insert("format", package->layout.format);
             result.insert("canVerify", currentRuntime() != nullptr);
             result.insert("checkedFit", fits_.contains(package->id.variant));
@@ -2144,7 +2317,11 @@ QVariantMap ModelHubModel::detail() const
             result.insert("installed", installed);
         }
     } else if (const auto *installed = selectedInstalled()) {
-        result.insert("title", installed->name);
+        result.insert("title", packageDisplayName(*installed));
+        if (name_settings_) {
+            result.insert("customName", custom_names_.value(selectedKey(), QString{}));
+            result.insert("defaultName", installed_package_label(*installed, installed_));
+        }
         result.insert("available", installed->available);
         result.insert("facts", QStringList{origin_name(installed->origin),
             installed->available ? tr("Package files available") : tr("Package files unavailable")});
@@ -2157,6 +2334,16 @@ QVariantMap ModelHubModel::detail() const
         result.insert("format", installed->layout.format);
         if (installed->available)
             result.insert("fit", fit_details(fits_.value(selectedKey()), currentRuntime()));
+    } else if (tab_ == Installed && display_names_.contains(selectedKey())) {
+        for (const auto &value : deployments_) {
+            const auto row = value.toMap();
+            if (row.value("key").toString() != selectedKey())
+                continue;
+            result.insert("title", display_names_.value(selectedKey()));
+            result.insert("customName", custom_names_.value(selectedKey(), QString{}));
+            result.insert("defaultName", row.value("name"));
+            break;
+        }
     } else if (const auto *job = selectedDownload()) {
         result.insert("title", job->package.model.entry);
         result.insert("variant", job->package.variant);
@@ -2194,7 +2381,7 @@ void ModelHubModel::install(const QString &entry, const QString &revision, const
         const auto &fits = selected ? fits_ : cached->fits;
         for (const auto &package : source->packages) {
             if (package.id.variant == variant && total(package.layout) &&
-                fits.contains(variant) && placement(fits.value(variant)) &&
+                fits.contains(variant) && !fits.value(variant).installation_blocked() && placement(fits.value(variant)) &&
                 (riskAcknowledged || install_risk(fits.value(variant)).isEmpty()) &&
                 packageAction(package).isEmpty()) {
                 setError({});
