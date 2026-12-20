@@ -1,0 +1,132 @@
+# Model Hub 7 — discovery, downloads and local model identity
+
+This specification supersedes every conflicting requirement in earlier specs,
+including Model Hub stages 1–6. Preserve all non-conflicting requirements.
+Extend the existing Qt Quick UI, backend services and persistence. Keep
+discovery visibility, permission to download and readiness to run separate.
+
+## Discover
+
+- Keep tabs, hardware summary and settings accessible. Use one compact toolbar
+  below the tabs on wide windows and two rows on narrow windows. Give search
+  the flexible space, followed by source, runtime/purpose, sort, Filters with
+  active count, Reset and a collapse chevron. Put Show unsuitable in Filters.
+  Move Load more to the list footer. Use standard application control styles.
+- Collapse the toolbar into the tab row. Retain search there when space allows,
+  otherwise indicate an active query. Keep active filters apparent and expansion
+  accessible. Preserve criteria, selection and scroll position across folding.
+  Remember the folded state across visits. Keep this toolbar off other tabs.
+- Target total header heights including tabs of 105–115 logical pixels wide,
+  145–160 in narrow layouts and 50–55 collapsed at normal font size. Adapt to
+  font scaling and translations. Avoid clipping controls or covering results.
+- Initial state and Reset use Hugging Face, Run with embedded llama when
+  available, Relevance, empty search and Show unsuitable off. All capability
+  filters start at Ignore, count zero. Clear all removes capability constraints.
+  Remove implicit Text → Text requirements from UI, query construction, remote
+  filtering and local matching. Preserve explicit user choices. Runtime purpose
+  still scopes discovery under stage 6. Changing purpose must never silently
+  add modality requirements.
+
+## Result cards and details
+
+- Let the identity column fill all space left by a bounded action column.
+  Use a 44–48 logical pixel publisher avatar. Place info, browser and copy
+  immediately after the natural-width name. Reserve room for those actions,
+  allow two title lines when narrow and elide only when space runs out.
+  Provide the full name on hover and to assistive technology.
+- On the right show fit, variant selector, primary Download and flat secondary
+  Review variants, in that order. Keep cards compact. Show the selector whenever
+  variants are known. With unresolved metadata, Download resolves the package
+  and lets the user choose as needed without a mandatory visit to details.
+- Prefer a suitable quality quantization within the estimated memory budget
+  over an oversized first entry such as BF16. Use existing recommendations,
+  preserve explicit choices across metadata refreshes and navigation, and
+  allow manual selection even when no variant is predicted to fit.
+- In details show the selected variant once. Arrange selector, Verify fit and
+  Download in one row where possible. Reflow on narrow screens. Both entry
+  points use the same selected variant, package resolution and confirmation.
+- Fit verification is optional and independent. Unknown, unverified, pending,
+  failed or negative fit assessments, unknown architectures and incompatible
+  runtimes may warn but must never veto an otherwise valid download, including
+  in backend checks. Show unsuitable controls discovery visibility only.
+  Preserve actual transfer prerequisites, access controls, integrity checks
+  and separate safeguards for loading or executing a model.
+- Always present one lightweight confirmation before starting a new download.
+  Show original model identity, variant, all package components including shards
+  and dependencies, total transfer size and relevant warnings. Mark unknown
+  sizes explicitly. Never present a known subtotal as a complete total.
+  Include an optional custom name with the original name as placeholder.
+  No extra fit confirmation. Cancelling leaves no new job or saved rename.
+
+## Installed and Downloads
+
+- Use a horizontal resizable SplitView with persisted divider position, about
+  320 logical pixels for the initial desktop sidebar, sensible minimum widths
+  and bounds adjusted to the current window.
+- Share model identity and capability rendering across all tabs, with compact
+  variants for sidebars. Use the display name as title. Show distinct source
+  and inference provider icons with tooltips and accessible names, e.g.
+  Hugging Face or local file, and embedded llama, Whisper or stable diffusion.
+  Remove provider suffixes from titles. Keep variant, package size, status and
+  applicable progress legible. Reuse Discover capability icons and meanings.
+- Installed lists models with locally available installations or registered
+  external files. Keep cancelled and failed attempts exclusively in Downloads.
+  A failed or cancelled attempt must not hide an independent valid installation.
+  Offer Retry and Delete for these attempts even with zero bytes, no partial
+  file or no installation record. If legacy cancelled entries appear in
+  Installed, support deletion there too.
+- Keep Cancel for queued jobs, Pause/Cancel for active transfers and Resume/Delete
+  for paused jobs. Delete removes the selected record and its owned, unshared
+  partial files. Missing files must not prevent record cleanup. Preserve valid
+  installations and shared dependencies when clearing failed attempts. Retain
+  managed uninstall and remove external registrations without deleting original
+  files. Refresh both tabs and their selections after changes.
+
+## Capability evidence and settings
+
+- The backend model service owns capability resolution and persistence. Reuse
+  existing evidence, model profiles and runtime observations. Hub views consume
+  resolved capabilities read-only. Keep capability overrides and inference
+  configuration exclusively in Settings → Models. Link there from Installed
+  for the selected model.
+- Snapshot Discover evidence on job creation for offline use in Downloads.
+  Enrich it after installation. Inspect imported files locally in a background
+  worker. Backfill existing installations lazily. Never contact a repository
+  automatically for an import. Cache evidence per variant and invalidate stale
+  observations when files or relevant templates change.
+- Inspect GGUF metadata and tensor descriptors without loading model weights.
+  Use architecture and expert counts for MoE, template and special-token clues
+  for tools and reasoning, and appropriate format-specific inspection for
+  other runtimes. Treat templates as untrusted data. Keep evidence provenance
+  and distinguish confirmed, publisher-declared, inferred, unknown and
+  unsupported. Missing evidence means unknown. Keep user overrides separate.
+- Distinguish model support from installed companion files and runtime support.
+  For example, explain a missing vision projector in details even when the
+  model advertises vision. Use the same resolved data in Hub, Chat, workflows
+  and inference, accounting for actual runtime readiness.
+
+## Custom names
+
+- Allow naming in download confirmation, renaming via a pencil beside the
+  Installed name and editing in Settings → Models. All use one backend property
+  per variant. Carry the confirmed name through the job into the installation.
+  Clearing it restores the original display name.
+- Reflect changes throughout the application. Retain original name, repository
+  ID when available and filenames in Technical details. Never rename files or
+  change stable IDs, chat references or workflow bindings.
+
+## Acceptance checks
+
+- Exercise approximately 690×445 and 1366×740 windows, scaling, long names and
+  resizing. Verify the full DeepSeek title when it fits, compact header, footer
+  pagination, persistent folding and splitters, and keyboard-accessible actions.
+- Test initial, Reset and Clear all queries for hidden modality constraints.
+  Verify purpose scoping and explicit filters still work.
+- Exercise both download paths with unresolved variants, oversized BF16,
+  failed verification and incompatible runtime. Verify a single confirmation,
+  correct package totals, preserved selection and no transfer on dismissal.
+- Test zero-byte cancellation, partial failure, retry, legacy cleanup and
+  external removal. Verify both tabs immediately and after restart.
+- Test offline evidence for downloads and imports, missing projectors, unknown
+  capabilities, settings overrides and independent names for two quantizations.
+  Verify all three naming paths, clearing, persistence and stable references.
