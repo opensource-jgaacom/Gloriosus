@@ -1,0 +1,90 @@
+# Model Hub 8 — remote discovery filters and pagination
+
+Supersedes conflicting requirements in all earlier specs, including stage 7.
+Preserve other behavior, especially advisory fit checks, runtime scope and
+the absence of implicit modality filters. Extend the existing Hub and repository
+adapters. No catalogue service or new Settings page in this stage.
+
+## Publisher
+
+- In Discover → Filters add one editable combo labelled Publisher. Explain
+  that this is the repository owner, which may be a quantizer or the original
+  author. Keep it independent of repository source and inference provider.
+- Default to Any publisher. Seed the Hugging Face suggestions with unsloth,
+  bartowski, mradermacher and ggml-org. Keep suggestions in one maintainable
+  source-specific list. These are conveniences, never a whitelist or trust grant.
+- Allow typing any user or organization handle. Offer case-insensitive local
+  completion without forcing a match. Enter or Apply commits the actual typed
+  value even if no list item is selected. Preserve it when reopening Filters.
+  Trim whitespace. Empty, clear and Any publisher remove the constraint.
+- Pass one handle as the encoded author query parameter on every Hugging Face
+  page. Combine with free-text search and other filters. Never append it to
+  the search text or interpret it as a URL. No account lookup while typing.
+  Unknown publishers should yield an ordinary empty result or a clear API error.
+
+## Parameter range
+
+- Replace Min/Max size in Filters with Min/Max parameters. Retire the corresponding
+  byte filters from discovery, including stale persisted values. Never reinterpret
+  bytes as parameter counts. Keep package sizes, download totals and fit estimates.
+- Offer Any, 0.5B, 1B, 2B, 3B, 4B, 6B, 8B, 12B, 16B, 24B, 32B, 48B, 64B,
+  80B, 120B, 200B, 400B, 800B and 1T. Use 1T as a finite bound. For 1T+
+  select minimum 1T and maximum Any. Store exact 64-bit counts in C++.
+- Bounds are inclusive and independent. Reject inverted ranges inline before
+  applying. Use total parameters including all MoE experts. Explain that active
+  parameters, package bytes and runtime memory are separate measurements.
+- Send num_parameters as one value, e.g. min:1B,max:4B, max:4B or min:1B.
+  Omit it for two unbounded ends. Serialize independently of UI locale.
+  Combine with existing apps, format, purpose, search and sort parameters.
+  Do not force LLM defaults on image generation or unrelated runtimes.
+- Show the effective bounds and publisher in active filter summaries, including
+  when folded. Distinguish automatic and explicit maximums. Show unsuitable
+  operates independently. Explain that repositories without indexed counts
+  may be missed and offer clearing the range. Never silently broaden a query.
+
+## Hardware defaults for local llama
+
+- Minimum defaults to Any. Derive maximum in the C++ Hub model on initialization
+  once hardware information is available. Use configured capacity budgets or
+  total usable capacity, independent of free memory and currently loaded models.
+  Keep policy in a testable helper ready for future Settings overrides.
+- Initial discrete GPU baseline, using the largest threshold reached:
+
+  | VRAM GiB | 2 | 4 | 6 | 8 | 12 | 16 | 24 | 32 | 48 | 64 | 96+ |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | Max | 6B | 12B | 24B | 32B | 48B | 64B | 120B | 200B | 200B | 400B | Any |
+
+- For CPU-only and unified memory use usable RAM once. For hybrid inference
+  take the more generous of the VRAM baseline and a RAM-based ceiling. Initial
+  RAM heuristic: allow 2B total parameters per usable GiB, round up to the next
+  offered bound, use Any above 1T. Do not double count shared memory. With no
+  usable capacity information use Any. These are tunable discovery heuristics.
+- Display the actual selected value. Late initialization must respect edits,
+  including explicit Any. Reset restores hardware defaults and Any publisher.
+  Clear all removes both bounds and publisher. Keep explicit choices stable
+  across paging, folding and metadata updates. Fit and download remain independent.
+
+## Pagination
+
+- Retain bounded requests per user action, cancellation, deduplication, cursor
+  validation and stale-response protection. Remove the 12-page lifetime cutoff.
+  Keep Load more available while a valid continuation exists, even after an
+  entirely filtered batch. Preserve unconsumed results between calls. Detect
+  repeated cursors and stop safely. Never start an unbounded automatic scan.
+- Include publisher and both bounds in query identity. Restart on changes,
+  discard stale replies and reset counters. Display matching and examined
+  repository counts. Distinguish exhausted results from filtered batches.
+- Keep Created and Updated remotely sorted. For local release-date sorting,
+  merge and re-sort accumulated results per bounded batch and indicate that
+  ordering covers only fetched results. Preserve selection by stable ID.
+
+## Acceptance
+
+- Check outgoing requests for preset and arbitrary publishers, typed Apply,
+  clearing, one-sided and combined ranges, decimal locales and continuation.
+  Verify representative GGUF results against indexed counts and check behavior
+  with missing counts. Surface rejected filters instead of silently ignoring them.
+- Cover CPU, discrete, hybrid, unified, unknown and delayed hardware information,
+  explicit Any, Reset, Clear all, no implicit text filters and no hidden byte limits.
+- Exercise more than 12 pages, empty intermediate batches, duplicate results,
+  repeated cursors, cancellation, filter changes and incremental release sorting.
