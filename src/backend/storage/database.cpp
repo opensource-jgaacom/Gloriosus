@@ -478,6 +478,14 @@ constexpr std::array migrations{
         CREATE UNIQUE INDEX IF NOT EXISTS model_download_pending
             ON model_download_job(repository, entry, revision, variant) WHERE state NOT IN (5, 7);
     )sql",
+    R"sql(
+        ALTER TABLE model_download_job ADD COLUMN custom_name TEXT NOT NULL DEFAULT '';
+        ALTER TABLE model_download_job ADD COLUMN evidence TEXT NOT NULL DEFAULT '';
+        ALTER TABLE installed_package ADD COLUMN custom_name TEXT;
+        ALTER TABLE installed_package ADD COLUMN evidence TEXT NOT NULL DEFAULT '';
+        ALTER TABLE installed_package ADD COLUMN observation TEXT NOT NULL DEFAULT '';
+        ALTER TABLE installed_package ADD COLUMN observation_key TEXT NOT NULL DEFAULT '';
+    )sql",
 };
 constexpr int current_version = migrations.size();
 

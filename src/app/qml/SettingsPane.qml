@@ -381,6 +381,7 @@ Pane {
 
                 Loader {
                     anchors.fill: parent
+                    id: modelsLoader
                     visible: pane.section === "models"
                     sourceComponent: pane.modelsPage
                 }
@@ -405,6 +406,11 @@ Pane {
                         objectName: "pane-hub"
                         hub: pane.modelHub
                         uiScale: pane.uiScale
+                        preferencesUrl: pane.preferencesUrl
+                        onModelSettingsRequested: packageId => {
+                            pane.openSection("models")
+                            modelsLoader.item?.openInstalledPackage(packageId)
+                        }
                     }
                 }
 

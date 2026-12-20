@@ -56,6 +56,7 @@ public:
     QString modelDisplayName(const QString &id, const QString &fallback) const;
     QString modelDisplayName(const ModelPackageId &id, const QString &fallback) const;
     QVariantList namedChoices(QVariantList rows, const char *role = "label") const;
+    Q_INVOKABLE QVariantMap installedName(const QString &id) const;
     Q_INVOKABLE bool saveDisplayName(const QString &id, const QString &name);
 
     int rowCount(const QModelIndex &parent = {}) const override;
@@ -91,6 +92,9 @@ public:
     Q_INVOKABLE void setPurpose(const QString &value);
     Q_INVOKABLE void setRepository(const QString &key);
     Q_INVOKABLE QString sizeRangeError(const QString &minimum, const QString &maximum) const;
+    Q_INVOKABLE void resetDiscovery();
+    Q_INVOKABLE void prepareDownload(const QString &entry, const QString &variant);
+    Q_INVOKABLE void chooseVariant(const QString &entry, const QString &variant);
     Q_INVOKABLE void search(const QVariantMap &filters);
     Q_INVOKABLE void retrySearch();
     Q_INVOKABLE void loadMore();
@@ -105,12 +109,13 @@ public:
     Q_INVOKABLE void setDevice(const QString &key);
     Q_INVOKABLE void setWorkload(const QString &key, const QVariant &value);
     Q_INVOKABLE void install(const QString &entry, const QString &revision, const QString &variant,
-        bool riskAcknowledged = false);
+        bool riskAcknowledged = false, const QString &customName = {});
     Q_INVOKABLE void controlCardDownload(const QString &target, const QString &action);
     Q_INVOKABLE void deleteDownload(const QString &packageKey);
     Q_INVOKABLE void controlDownload(const QString &action);
 
 signals:
+    void downloadPrepared(const QVariantMap &package);
     void displayNamesChanged();
     void repositoriesChanged();
     void repositoryChanged();
@@ -162,7 +167,9 @@ private:
     QCoro::Task<void> fetchSearch(ModelRepositoryId repository, ModelSearchQuery query, std::stop_token stop);
     QCoro::Task<void> fetchDetails(RepositoryModelId model, std::stop_token stop);
     QCoro::Task<void> assess(QString variant, FitTarget target, ModelFitRequest request, std::stop_token stop);
-    QCoro::Task<void> enqueue(ModelPackageId package, ModelFitRequest request, bool riskAcknowledged);
+    QCoro::Task<void> enqueue(ModelPackageId package, ModelFitRequest request, bool riskAcknowledged, QString custom_name);
+    QCoro::Task<void> renamePackage(InstalledPackageId id, QString name);
+    QCoro::Task<void> removeExternal(InstalledPackageId id);
     QCoro::Task<void> removeDownload(InstalledPackageId package, QString jobKey);
     QCoro::Task<void> control(ModelDownloadId job, QString action);
 
@@ -178,6 +185,10 @@ private:
     QCoro::Task<void> inspectSize(RepositoryModelId id, std::stop_token stop);
     QString quickFit(const RepositoryModel &row, std::optional<quint64> package_size = {}) const;
     QVariantMap presentation(const RepositoryModel &row) const;
+    QVariantMap libraryPresentation(const ModelDescriptor &published, const ModelDescriptor &local,
+        const std::optional<ModelPackageId> &source, const QString &architecture,
+        const std::optional<ModelDescriptor> &deployment = {}) const;
+    QString downloadDisplayName(const ModelDownloadStatus &job) const;
     QVariantMap card(const RepositoryModel &row) const;
     QVariantMap packageAction(const ModelPackage &package) const;
     QUrl page(const QString &entry) const;
@@ -205,7 +216,10 @@ private:
     std::optional<double> min_size_gib_, max_size_gib_;
     bool filterPackages(RepositoryModelDetails &details, const RepositoryModelId &model) const;
     std::array<QString, 3> selections_;
-    QString chosen_variant_;
+    QHash<QString, QString> chosen_variants_;
+    QString chosenVariant(const RepositoryModelDetails &details) const;
+    QCoro::Task<void> resolveDownload(RepositoryModelId model, QString variant, std::stop_token stop);
+    void presentDownload(const RepositoryModel &row, const QString &variant);
     QString repository_, cursor_, error_, search_error_, detail_error_, snapshot_error_;
     ModelSearchQuery query_;
     int automatic_refills_ = 0;

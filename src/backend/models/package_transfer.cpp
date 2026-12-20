@@ -466,11 +466,10 @@ void validateDownloadAdmission(const QString &profile, const ModelDownloadManife
     quint64 total = 0;
     for (size_t i = 0; i < manifest.package.layout.files.size(); ++i) {
         const auto &file = manifest.package.layout.files[i];
-        require(file.bytes.has_value(), "The model download size is unknown.");
         // Candidates are verified and the actual staging budget is checked on
         // the worker. They may become unavailable after this preview.
         if (digests[i].sha256.isEmpty() || !reusable_artifacts.contains(digests[i].sha256))
-            total += *file.bytes;
+            total += file.bytes.value_or(0);
     }
     const QStorageInfo storage(profile);
     require(storage.isValid() && storage.isReady() && storage.bytesAvailable() >= disk_reserve &&
@@ -709,8 +708,8 @@ void removeInstalledFiles(const TransferPaths &paths, const ModelPackageLayout &
 void discardStaging(const TransferPaths &paths)
 {
     const auto directory = scratch(paths, false);
-    if (QFileInfo::exists(directory) && !QDir(directory).removeRecursively())
-        LFLOG_ERROR << "Could not remove a model download staging directory";
+    require(!QFileInfo::exists(directory) || QDir(directory).removeRecursively(),
+        "Could not remove the download staging directory.");
 }
 
 } // namespace gloriosus::packages

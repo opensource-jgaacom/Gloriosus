@@ -10,6 +10,7 @@ ColumnLayout {
     required property real uiScale
     required property bool existing
 
+    property bool packageNameManaged: false
     property var inherited: ({})
     property var featureChoices: [0, 0, 0, 0]
     property var inputs: []
@@ -70,7 +71,7 @@ ColumnLayout {
             existing: existing,
             provider: provider,
             nativeId: nativeId.text,
-            name: nameField.text,
+            name: fields.packageNameManaged ? "" : nameField.text,
             group: groupField.text,
             description: description.text,
             enabled: active.checked,
@@ -115,11 +116,13 @@ ColumnLayout {
     }
 
     Label {
+        visible: !fields.packageNameManaged
         text: qsTr("Display name")
     }
 
     TextField {
         id: nameField
+        visible: !fields.packageNameManaged
         Layout.fillWidth: true
         Accessible.name: qsTr("Display name")
         placeholderText: fields.inherited.inheritedName ?? ""

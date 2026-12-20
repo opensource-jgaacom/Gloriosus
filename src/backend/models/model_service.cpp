@@ -153,6 +153,32 @@ ModelRecord read_record(const Statement &row)
     return catalog::resolve_model(std::move(config), std::move(discovered));
 }
 
+ModelRecord resolve_library_record(ModelRecord record, const packages::Registration &entry)
+{
+    const auto &package = entry.package;
+    const auto &observed = package.observation;
+    if (!entry.observation_key.isEmpty()) {
+        const auto observed_gguf = observed.metadata.value("source") == QStringLiteral("GGUF metadata");
+        if (packages::observationKey(entry) != entry.observation_key || !observed_gguf) {
+            record = catalog::resolve_model(std::move(record.config), {});
+            if (!record.config.overrides.name)
+                record.effective.name = package.name;
+        } else {
+            const auto prior_hash = record.discovered
+                ? record.discovered->metadata.value("chat_template_sha256") : QJsonValue{};
+            if (!record.discovered || prior_hash != observed.metadata.value("chat_template_sha256")) {
+                auto discovered = observed;
+                discovered.id = record.config.id;
+                discovered.name = package.name;
+                record = catalog::resolve_model(std::move(record.config), std::move(discovered));
+            }
+        }
+    }
+    if (package.custom_name)
+        record.effective.name = package.custom_name->isEmpty() ? package.name : *package.custom_name;
+    return record;
+}
+
 void retain_provisional(ModelDescriptor &current, const ModelDescriptor &prior)
 {
     if (!current.metadata.value("llama_cpp").toBool() || !prior.metadata.value("llama_cpp").toBool() ||
@@ -670,7 +696,7 @@ public:
         co_return co_await database_task(database_path_, "list selectable models", Access::Read, [](Database &db) {
             auto rows = db.prepare(R"sql(
                 SELECT m.provider_id, m.model_id, m.enabled, m.manual, m.overrides, m.defaults, d.descriptor,
-                    p.type, i.components
+                    p.type, i.components, i.id
                 FROM model_config AS m JOIN provider_config AS p ON p.id = m.provider_id
                 LEFT JOIN model_discovery AS d USING (provider_id, model_id)
                 LEFT JOIN local_model AS l USING (provider_id, model_id)
@@ -688,7 +714,11 @@ public:
                 if (!rows.isNull(8) && !packages::decode_references(rows.text(8)).available())
                     continue;
 #endif
-                values.push_back(read_record(rows).effective);
+                auto record = read_record(rows);
+                if (!rows.isNull(9))
+                    if (const auto entry = packages::read(db, {QUuid{rows.text(9)}}))
+                        record = resolve_library_record(std::move(record), *entry);
+                values.push_back(std::move(record.effective));
             }
             return values;
         });
@@ -710,6 +740,8 @@ public:
                 while (rows.next()) {
                     auto record = read_record(rows);
                     if (!rows.isNull(7)) {
+                        if (const auto entry = packages::read(db, {QUuid{rows.text(11)}}))
+                            record = resolve_library_record(std::move(record), *entry);
                         record.effective.metadata.insert("local_available", rows.integer(7) != 0 &&
                             packages::decode_references(rows.text(10)).available());
                         record.effective.metadata.insert("installed_package", rows.text(11));
@@ -751,41 +783,12 @@ public:
 
     QCoro::Task<void> removeModelConfig(ModelId id) override
     {
-#ifdef GLORIOSUS_LOCAL_LLAMA
-        if (!co_await manager_.unload(id))
-            throw std::runtime_error{"Wait for the embedded inference requests to finish before removing this model."};
-#endif
-        const auto remove = [id](Database &db) {
-            catalog::validate(id);
-            auto local = db.prepare(R"sql(
-                SELECT p.fingerprint, p.file_identity, p.id FROM local_model l
-                JOIN installed_package p ON p.id = l.package_id
-                WHERE l.provider_id = ? AND l.model_id = ?
-            )sql", uuid(id.provider), id.model);
-            if (local.next()) {
-                for (int column : {0, 1}) {
-                    const auto key = local.text(column);
-                    if (!key.isEmpty())
-                        db.write("INSERT OR IGNORE INTO excluded_local_model VALUES (?)", key);
-                }
-                const auto package_id = local.text(2);
-                db.write("DELETE FROM model_config WHERE provider_id = ? AND model_id = ?", uuid(id.provider), id.model);
-                db.write("DELETE FROM installed_package WHERE id = ?", package_id);
-                return;
-            }
-            db.write(R"sql(
-                UPDATE model_config SET enabled = 1, manual = 0, overrides = ?, defaults = ?
-                WHERE provider_id = ? AND model_id = ? AND EXISTS (
-                    SELECT 1 FROM model_discovery WHERE provider_id = ? AND model_id = ?
-                )
-            )sql", catalog::encode(ModelOverrides{}), catalog::encode(InferenceOptions{}),
-                uuid(id.provider), id.model, uuid(id.provider), id.model);
-            if (db.changes())
-                return;
-            db.write("DELETE FROM model_config WHERE provider_id = ? AND model_id = ?", uuid(id.provider), id.model);
-        };
-        co_await database_task(database_path_, "remove model", Access::Write, remove);
-        model_changed(id.provider, id);
+        return removeModel(std::move(id), std::nullopt);
+    }
+
+    QCoro::Task<void> removeExternalModel(ModelId id, InstalledPackageId package) override
+    {
+        return removeModel(std::move(id), package);
     }
 
 #ifdef GLORIOSUS_LOCAL_LLAMA
@@ -1148,6 +1151,50 @@ public:
     }
 
 private:
+    QCoro::Task<void> removeModel(ModelId id, std::optional<InstalledPackageId> expected_package)
+    {
+#ifdef GLORIOSUS_LOCAL_LLAMA
+        if (!co_await manager_.unload(id))
+            throw std::runtime_error{"Wait for the embedded inference requests to finish before removing this model."};
+#endif
+        const auto remove = [id, expected_package](Database &db) {
+            catalog::validate(id);
+            auto local = db.prepare(R"sql(
+                SELECT p.fingerprint, p.file_identity, p.id, p.origin FROM local_model l
+                JOIN installed_package p ON p.id = l.package_id
+                WHERE l.provider_id = ? AND l.model_id = ?
+            )sql", uuid(id.provider), id.model);
+            if (local.next()) {
+                const auto package_id = local.text(2);
+                if (expected_package && (packages::key(*expected_package) != package_id ||
+                        local.integer(3) == int(InstalledModelPackage::Origin::ManagedDownload)))
+                    throw std::invalid_argument{"The external model registration changed."};
+                for (int column : {0, 1}) {
+                    const auto key = local.text(column);
+                    if (!key.isEmpty())
+                        db.write("INSERT OR IGNORE INTO excluded_local_model VALUES (?)", key);
+                }
+                db.write("DELETE FROM model_config WHERE provider_id = ? AND model_id = ?", uuid(id.provider), id.model);
+                db.write("DELETE FROM installed_package WHERE id = ?", package_id);
+                return;
+            }
+            if (expected_package)
+                throw std::invalid_argument{"The external model registration is no longer available."};
+            db.write(R"sql(
+                UPDATE model_config SET enabled = 1, manual = 0, overrides = ?, defaults = ?
+                WHERE provider_id = ? AND model_id = ? AND EXISTS (
+                    SELECT 1 FROM model_discovery WHERE provider_id = ? AND model_id = ?
+                )
+            )sql", catalog::encode(ModelOverrides{}), catalog::encode(InferenceOptions{}),
+                uuid(id.provider), id.model, uuid(id.provider), id.model);
+            if (db.changes())
+                return;
+            db.write("DELETE FROM model_config WHERE provider_id = ? AND model_id = ?", uuid(id.provider), id.model);
+        };
+        co_await database_task(database_path_, "remove model", Access::Write, remove);
+        model_changed(id.provider, id);
+    }
+
 #ifdef GLORIOSUS_LOCAL_LLAMA
     QCoro::Task<void> import_selection(ProviderId provider, QStringList paths, bool directory,
         std::optional<ModelId> locate, std::stop_token stop)
@@ -1427,6 +1474,7 @@ QCoro::Task<InferenceTarget> load_inference_target(QString database_path, ModelI
             const auto entry = packages::read(db, {QUuid::fromString(row.text(0))});
             if (!entry || (verify_local_references && !entry->references.available()))
                 throw std::invalid_argument{"A registered GGUF file is inaccessible. Rescan or locate its files."};
+            target.model = resolve_library_record(std::move(target.model), *entry);
             LocalModelConfig local;
             local.id = model;
             read_gguf_references(*entry, local);

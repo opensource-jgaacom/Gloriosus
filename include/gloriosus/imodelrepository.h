@@ -23,6 +23,7 @@ struct ModelDownloadManifest {
     };
     ModelPackage package;
     std::vector<Source> sources;
+    std::optional<RepositoryModel> evidence; ///< Claims from the pinned listing, without transfer instructions.
 };
 
 /** @brief Backend adapter for a configured model source. */

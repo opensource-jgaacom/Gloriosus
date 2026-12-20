@@ -4,6 +4,7 @@
 #include "ilocalmodelservice.h"
 #include <QCoroTask>
 #include <stop_token>
+#include <stdexcept>
 
 namespace gloriosus {
 
@@ -76,6 +77,13 @@ public:
      *  Preserve history and statistics; resolve active invocations safely.
      */
     virtual QCoro::Task<void> removeModelConfig(ModelId id) = 0;
+
+    /** Remove an external registration only if its package binding still matches. */
+    virtual QCoro::Task<void> removeExternalModel(ModelId, InstalledPackageId)
+    {
+        throw std::invalid_argument{"External model removal is unavailable."};
+        co_return;
+    }
 
     /** @brief Refresh stale passive metadata for the exact deployment.
      *  Private observations may only be retained in memory.

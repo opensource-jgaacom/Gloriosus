@@ -48,6 +48,9 @@ struct GgufMemoryInfo {
     bool incompatible = false;
 };
 
+// Metadata-only observation for inventory, including models the runtime cannot bind.
+ModelDescriptor observe_model(LocalModelConfig model, const ExecutionContext &context);
+
 bool supports_projector_type(const QString &name);
 
 // Blocking passive inspection, for callers already on a worker.

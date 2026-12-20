@@ -120,9 +120,12 @@ MUST keep specialist downloads available in Settings. Explicit acquisition publi
 MUST keep a profile-owned durable download queue with typed snapshot invalidations and a restartable installation checkpoint. Re-resolve the pinned manifest for any resumed transfer. Persist file identity only for safe partial resumption, and authorize every transfer redirect without forwarding origin credentials.
 MUST publish ordered components only after all verify and the complete package is promoted. Reconcile interrupted publications at startup. Verify pinned specialist files in their existing profile folders and adopt them in place. Runtime binding errors do not invalidate inventory entries.
 MUST expose Discover, Installed and Downloads from Models. Subscribe to inventory and job invalidations before reading snapshots. Cancel superseded repository and fit requests. Keep jobs running when the page closes. Keep installed packages and downloads available without a discovery runtime.
-MUST show preliminary fit estimates from repository metadata in Discover. Keep unverified candidates visible and distinguish estimates from detailed runtime results. Read bounded remote GGUF metadata only for an explicitly selected variant on Verify fit and when revalidating its pinned manifest, runtime assessment and transfer admission before enqueue. Show unsuitable can reveal rejected candidates in the same scope.
+MUST show preliminary fit estimates from repository metadata in Discover. Keep unverified candidates visible and distinguish estimates from detailed runtime results. Read bounded remote GGUF metadata for an explicitly selected variant on Verify fit. Show unsuitable changes discovery visibility within the same scope. Revalidate the pinned manifest and transfer prerequisites before enqueue independently of fit or runtime compatibility.
 MUST preflight actual embedded inference loads with current resource evidence and existing residency, independently of stable Hub estimates. Serialize substantial embedded load allocations. Passive inspection is not process-level containment.
-MUST implement in stages using model-hub-1.ai through model-hub-6.ai. Load only the requested stage.
+MUST implement in stages using model-hub-1.ai through model-hub-7.ai. Load only the requested stage.
+
+MUST store the optional display name and repository evidence with a confirmed download and carry them into its installed variant. Preserve original identity and stable binding IDs.
+MUST keep local file observations, publisher claims, runtime readiness and user overrides independently identifiable. Inspect local files on workers and cache observations for unchanged variant references. Never access a repository to classify an import.
 
 [execution_registry]
 MUST backend-local, in-memory registry own execution lifecycle and authorization. Only trusted backend components register and retire executions.

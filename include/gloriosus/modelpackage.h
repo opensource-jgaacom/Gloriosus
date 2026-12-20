@@ -134,6 +134,10 @@ struct InstalledModelPackage {
     std::optional<ModelPackageId> source;
     ModelPackageLayout layout;
     bool available = false;
+    std::optional<QString> custom_name; ///< Empty means explicitly use the original name.
+    ModelDescriptor evidence;
+    ModelDescriptor observation;
+    std::optional<ModelDescriptor> deployment; ///< Effective profile when a runtime binding exists.
 };
 
 /** Display an installed package consistently across the Hub and workspaces. */

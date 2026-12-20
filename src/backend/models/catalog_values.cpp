@@ -369,6 +369,23 @@ QJsonObject discovery_metadata(const QJsonObject &metadata)
         }
     }
 
+    for (const auto key : {"mixture_of_experts", "tool_template_clue", "reasoning_template_clue",
+                           "speech_header_verified"}) {
+        const auto value = metadata.value(key);
+        if (value.isBool())
+            result.insert(key, value);
+    }
+    for (const auto key : {"advertised_operation_source", "advertised_feature_source", "architecture_source"}) {
+        const int source = metadata.value(key).toInt(-1);
+        if (source >= 0 && source <= 4)
+            result.insert(key, source);
+    }
+    const auto repository = metadata.value("repository_name").toString();
+    if (!repository.isEmpty() && valid_text(repository, 128))
+        result.insert("repository_name", repository);
+    const auto runtime = metadata.value("package_runtime").toString();
+    if (runtime == u"image" || runtime == u"whisper" || runtime == u"llama")
+        result.insert("package_runtime", runtime);
     const auto normalize_observation = [](const QJsonObject &value) {
         QJsonObject observed;
         const auto source = value.value("source").toString();

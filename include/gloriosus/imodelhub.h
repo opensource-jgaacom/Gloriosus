@@ -4,6 +4,7 @@
 #include "modelsearch.h"
 
 #include <QCoroTask>
+#include <stdexcept>
 #include <stop_token>
 #include <variant>
 #include <utility>
@@ -27,6 +28,8 @@ struct ModelDownloadStatus {
     bool missing_checksums = false; ///< At least one required file has no upstream hash.
     std::optional<ModelId> runtime_model;
     QString binding_error;
+    QString custom_name;
+    ModelDescriptor evidence;
 };
 
 /** @brief Frontend API for model acquisition and the profile's package inventory.
@@ -55,11 +58,32 @@ public:
     {
         co_return co_await enqueueDownload(std::move(package));
     }
+    virtual QCoro::Task<ModelDownloadId> enqueueNamedDownload(ModelPackageId package, QString)
+    {
+        co_return co_await enqueueDiscoveryDownload(std::move(package), {}, true);
+    }
+    virtual QCoro::Task<void> renameInstalledPackage(InstalledPackageId, QString)
+    {
+        throw std::invalid_argument{"Installed package naming is unavailable."};
+        co_return;
+    }
+    virtual QCoro::Task<void> removeExternalPackage(InstalledPackageId)
+    {
+        throw std::invalid_argument{"External package removal is unavailable."};
+        co_return;
+    }
     /** Pause or cancel before filesystem promotion begins. */
     virtual QCoro::Task<void> pauseDownload(ModelDownloadId job) = 0;
     /** Continue a paused job or retry a failed job. */
     virtual QCoro::Task<void> resumeDownload(ModelDownloadId job) = 0;
     virtual QCoro::Task<void> cancelDownload(ModelDownloadId job) = 0;
+
+    /** Delete a paused, failed or cancelled attempt and its staging files. */
+    virtual QCoro::Task<void> deleteDownloadAttempt(ModelDownloadId)
+    {
+        throw std::invalid_argument{"Download attempt deletion is unavailable."};
+        co_return;
+    }
 
     /** Delete a completed managed download and its runtime registration. */
     virtual QCoro::Task<void> deleteDownload(InstalledPackageId package) = 0;

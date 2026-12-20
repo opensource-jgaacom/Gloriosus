@@ -71,12 +71,33 @@ Pane {
         providerDialog.open()
     }
 
+    function openInstalledPackage(packageId: string): void {
+        const deployment = catalog.installedDeployments().find(entry => entry.package === packageId)
+        if (deployment) {
+            const separator = deployment.key.indexOf("/")
+            selectedId = deployment.key.slice(0, separator)
+            editModel(deployment.key.slice(separator + 1))
+            return
+        }
+        const identity = hub?.installedName(packageId) ?? ({})
+        packageNameDialog.packageId = packageId
+        packageNameDialog.originalName = identity.defaultName ?? ""
+        packageNameField.text = identity.customName ?? ""
+        packageNameDialog.open()
+    }
+
     function editModel(nativeId: string) {
         catalog.clearError()
         modelDialog.providerId = providerId
         modelDialog.editing = nativeId.length > 0
         const settings = modelDialog.editing ? catalog.settingsForModel(providerId, nativeId) : ({})
         modelDialog.nativeId = nativeId
+        const deployment = catalog.installedDeployments().find(entry => entry.key === providerId + "/" + nativeId)
+        modelDialog.packageId = deployment?.package ?? ""
+        const identity = hub?.installedName(modelDialog.packageId) ?? ({})
+        modelDialog.originalName = identity.defaultName ?? ""
+        modelDialog.initialName = identity.customName ?? ""
+        installedNameField.text = modelDialog.initialName
         modelFields.reset(settings)
         modelDialog.localAvailable = settings.localAvailable ?? false
         modelGroup.currentIndex = modelGroup.indexOfValue(settings.residencyGroup ?? "")
@@ -99,8 +120,11 @@ Pane {
         function onSaved() {
             if (providerDialog.visible)
                 providerDialog.close()
-            if (modelDialog.visible)
+            if (modelDialog.visible) {
+                if (modelDialog.packageId && installedNameField.text !== modelDialog.initialName)
+                    pane.hub?.saveDisplayName(modelDialog.packageId, installedNameField.text)
                 modelDialog.close()
+            }
             if (deleteDialog.visible)
                 deleteDialog.close()
             if (residencyDialog.visible)
@@ -893,11 +917,32 @@ Pane {
     }
 
     Dialog {
+        id: packageNameDialog
+        property string packageId
+        property string originalName
+        anchors.centerIn: parent
+        width: Math.min(420 * pane.uiScale, parent.width - 16 * pane.uiScale)
+        title: qsTr("Installed model settings")
+        modal: true
+        standardButtons: Dialog.Save | Dialog.Cancel
+        contentItem: TextField {
+            id: packageNameField
+            placeholderText: packageNameDialog.originalName
+            Accessible.name: qsTr("Custom model name")
+            maximumLength: 256
+        }
+        onAccepted: pane.hub?.saveDisplayName(packageId, packageNameField.text)
+    }
+
+    Dialog {
         id: modelDialog
 
         property string providerId: ""
         property bool editing: false
         property string nativeId: ""
+        property string packageId: ""
+        property string originalName: ""
+        property string initialName: ""
         property bool localAvailable: false
         readonly property bool local: editing && pane.localProvider
 
@@ -970,11 +1015,25 @@ Pane {
                     }
                 }
 
+                Label {
+                    visible: !!modelDialog.packageId
+                    text: qsTr("Custom model name")
+                }
+                TextField {
+                    id: installedNameField
+                    visible: !!modelDialog.packageId
+                    Layout.fillWidth: true
+                    Accessible.name: qsTr("Custom model name")
+                    placeholderText: modelDialog.originalName
+                    maximumLength: 256
+                }
+
                 ModelFields {
                     id: modelFields
                     Layout.fillWidth: true
                     uiScale: pane.uiScale
                     existing: modelDialog.editing
+                    packageNameManaged: !!modelDialog.packageId
                 }
 
                 Label {

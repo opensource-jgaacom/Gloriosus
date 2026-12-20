@@ -58,7 +58,7 @@ int main(int argc, char **argv)
         return 1;
     const auto path = directory.filePath("test.sqlite3");
     using gloriosus::storage::initialize_database;
-    constexpr int latest_version = 22;
+    constexpr int latest_version = 23;
 
     auto first = initialize_database(path);
     auto second = initialize_database(path);
@@ -77,7 +77,34 @@ int main(int argc, char **argv)
     }
 #endif
 
-    if (!run_sql(path, R"sql(
+    const auto remove_hub_package_columns = R"sql(
+        ALTER TABLE installed_package DROP COLUMN observation_key;
+        ALTER TABLE installed_package DROP COLUMN observation;
+        ALTER TABLE installed_package DROP COLUMN evidence;
+        ALTER TABLE installed_package DROP COLUMN custom_name;
+    )sql";
+    if (!run_sql(path, remove_hub_package_columns) || !run_sql(path, R"sql(
+        ALTER TABLE model_download_job DROP COLUMN evidence;
+        ALTER TABLE model_download_job DROP COLUMN custom_name;
+        INSERT INTO installed_package (id, name, format, origin, components)
+            VALUES ('package-fixture', 'Original name', 'gguf', 0, '[{"path":"/fixture.gguf"}]');
+        INSERT INTO model_download_job (id, repository, entry, revision, variant, state)
+            VALUES ('attempt-fixture', 'repository', 'entry', 'revision', 'variant', 7);
+        UPDATE config SET value=22 WHERE key='schema_version';
+    )sql") || !QCoro::waitFor(initialize_database(path)) || !has_version(path, latest_version) ||
+        !run_sql(path, R"sql(
+        CREATE TEMP TABLE check_hub(count INTEGER CHECK(count = 1));
+        INSERT INTO check_hub SELECT count(*) FROM installed_package
+            WHERE id='package-fixture' AND name='Original name' AND custom_name IS NULL
+              AND evidence='' AND observation='' AND observation_key='';
+        INSERT INTO check_hub SELECT count(*) FROM model_download_job
+            WHERE id='attempt-fixture' AND state=7 AND custom_name='' AND evidence='';
+    )sql")) {
+        std::cerr << "Version 22 did not preserve the model registration and cancelled attempt\n";
+        return 1;
+    }
+
+    if (!run_sql(path, remove_hub_package_columns) || !run_sql(path, R"sql(
         DROP TABLE model_download_job;
         UPDATE config SET value=21 WHERE key='schema_version';
     )sql") || !QCoro::waitFor(initialize_database(path)) || !has_version(path, latest_version) ||
@@ -88,6 +115,7 @@ int main(int argc, char **argv)
 
     // The following fixtures rewind a database initialized by the current binary.
     const auto restore_legacy_local_schema = R"sql(
+        DROP TABLE model_download_job;
         DROP TABLE local_model;
         DROP TABLE installed_package;
         CREATE TABLE local_model (
@@ -131,6 +159,7 @@ int main(int argc, char **argv)
     }
 
     const auto remove_local_schema = R"sql(
+        DROP TABLE model_download_job;
         DROP INDEX builtin_local_provider;
         DROP TABLE local_model;
         DROP TABLE installed_package;

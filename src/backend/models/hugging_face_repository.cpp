@@ -452,7 +452,7 @@ public:
             LFLOG_DEBUG << "Hugging Face download manifest requires complete projector dependency evidence";
             throw std::runtime_error{"Could not confirm the package's required projector. Retry metadata inspection."};
         }
-        ModelDownloadManifest manifest{std::move(*found), {}};
+        ModelDownloadManifest manifest{std::move(*found), {}, std::move(listing.details.model)};
         for (const auto &file : manifest.package.layout.files) {
             if (file.source) {
                 const auto &source = *file.source;

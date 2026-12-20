@@ -264,12 +264,7 @@ QCoro::Task<void> desktop()
 
     expect(service.last_query.purpose == "fixture-purpose" && service.last_query.format.isEmpty(),
         "Initial search did not use the integration scope.");
-    const auto defaults = service.last_query.capabilities;
-    expect(defaults.size() == 2 && defaults.front().input == Modality::Text && !defaults.front().output &&
-        defaults.back().output == Modality::Text && !defaults.back().input &&
-        std::ranges::all_of(defaults, [](const auto &rule) {
-            return rule.any_operation && !rule.input_alone && rule.match == ModelFilterMatch::Require;
-        }), "Initial search must require text input and text output independently");
+    expect(service.last_query.capabilities.empty(), "Initial search imposed a hidden capability filter");
     model.select("one");
     model.openBrowser("two");
     expect(launches.isEmpty(), "Selection or a missing page launched the browser");
@@ -301,24 +296,24 @@ QCoro::Task<void> desktop()
     model.setShowUnsuitable(false);
     co_await until([&] { return service.details_cancelled; }, "Superseded detail was not cancelled");
     expect(model.detail().value("title") == "one" && model.variants().size() == 4 &&
-        !model.detail().value("possible").toBool() && service.fit_requests == 0,
+        model.detail().value("possible").toBool() && service.fit_requests == 0,
         "Opening a manifest should show unverified variants without detailed fit requests");
     model.selectVariant("gpu");
     model.verifyFit();
     co_await until([&] { return model.recommendedVariant() == "gpu"; }, "Verification did not confirm the selected GPU variant");
     expect(service.fit_requests == 1 && model.detail().value("possible").toBool(),
-        "Verification should inspect only the selected variant and enable its download");
+        "Verification should inspect only the selected variant and preserve download eligibility");
     model.selectVariant("too-large");
     model.verifyFit();
     co_await until([&] { return model.detail().value("checkedFit").toBool(); }, "Oversized variant verification did not finish");
     model.selectVariant("gpu");
-    expect(model.variants().size() == 3, "The confirmed oversized variant was not hidden");
+    expect(model.variants().size() == 4, "An oversized variant was removed from the selector");
     model.setShowUnsuitable(true);
-    expect(model.variants().size() == 4, "Unsuitable override failed");
+    expect(model.variants().size() == 4, "Discovery visibility changed the manual variant choices");
     model.setShowUnsuitable(false);
     model.setDevice("gpu");
     model.setWorkload("context", "8192");
-    expect(model.recommendedVariant().isEmpty() && service.fit_requests == 2,
+    expect(!model.detail().value("checkedFit").toBool() && service.fit_requests == 2,
         "Changing workload should invalidate verification without reading GGUF data");
     model.selectVariant("gpu");
     model.verifyFit();
@@ -417,7 +412,8 @@ QCoro::Task<void> desktop()
         const auto role = after_restart.roleNames().key("rowCard");
         return after_restart.data(after_restart.index(row), role).toMap().value("deleteKey").toString();
     };
-    expect(deleteKey(0).isEmpty(), "Cancelled download offered file deletion");
+    expect(deleteKey(0) == key(restarted.jobs.front().id.value) && after_restart.detail().value("retry").toBool(),
+        "Cancelled download did not offer deletion and retry");
     const InstalledPackageId managed{QUuid::createUuid()};
     restarted.jobs.front().installed = managed;
     restarted.packages.push_back({managed, "Managed package", InstalledModelPackage::Origin::ManagedDownload,
@@ -427,7 +423,8 @@ QCoro::Task<void> desktop()
     co_await until([&] { return deleteKey(0) == key(managed.value); }, "Completed download has no delete action");
     after_restart.setTab(ModelHubModel::Installed);
     co_await until([&] { return after_restart.rowCount() == 2; }, "Missing managed installation");
-    expect(deleteKey(0).isEmpty() && deleteKey(1) == key(managed.value), "Wrong installed delete target");
+    expect(deleteKey(0) == key(restarted.installed.value) && deleteKey(1) == key(managed.value),
+        "Wrong installed removal target");
     after_restart.deleteDownload(deleteKey(1));
     co_await until([&] { return after_restart.rowCount() == 1; }, "Deleted package remained installed");
     after_restart.setTab(ModelHubModel::Downloads);

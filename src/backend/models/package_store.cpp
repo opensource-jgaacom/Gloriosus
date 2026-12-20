@@ -1,25 +1,34 @@
 #include "package_store.h"
 #include "package_provenance.h"
 #include "../image/service.h"
+#include "../image/weight_metadata.h"
 #include "hugging_face_repository.h"
 #include "package_transfer.h"
 #include "download_queue.h"
+#include "catalog_values.h"
+#include <gloriosus/ieventsource.h>
+#include <gloriosus/imodelservice.h>
 
 #include "../storage/database_task.h"
 #include <gloriosus/logging.h>
 
 #ifdef GLORIOSUS_LOCAL_LLAMA
-#include "catalog_values.h"
+#include "gguf_discovery.h"
 #include "llama_fit.h"
 #endif
 
 #include <QDir>
+#include <QDataStream>
+#include <QCryptographicHash>
+#include <QtConcurrentRun>
+#include <QCoroFuture>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSet>
+#include <QPointer>
 #include <deque>
 
 namespace gloriosus::packages {
@@ -67,6 +76,13 @@ Registration read_package(const Statement &row)
     entry.fingerprint = row.text(12);
     entry.file_identity = row.text(13);
     entry.reference_revision = row.integer64(14);
+    if (!row.isNull(15))
+        package.custom_name = row.text(15);
+    if (!row.text(16).isEmpty())
+        package.evidence = catalog::decode_descriptor({}, row.text(16));
+    if (!row.text(17).isEmpty())
+        package.observation = catalog::decode_descriptor({}, row.text(17));
+    entry.observation_key = row.text(18);
     for (const auto &file : entry.references.files)
         package.layout.files.push_back(file.component);
     if (package.name.isEmpty() && !entry.references.files.empty())
@@ -77,7 +93,7 @@ Registration read_package(const Statement &row)
 constexpr auto package_columns = R"sql(
     SELECT id, name, format, architecture, quantization, origin, source_repository,
         source_entry, source_revision, source_variant, components, directory, fingerprint,
-        file_identity, reference_revision FROM installed_package
+        file_identity, reference_revision, custom_name, evidence, observation, observation_key FROM installed_package
 )sql";
 
 bool inside(const QString &directory, const QString &file)
@@ -166,19 +182,161 @@ Store::Store(QString database_path)
 {
 }
 
+QString observationKey(const Registration &entry)
+{
+    QByteArray encoded;
+    QDataStream stream(&encoded, QIODevice::WriteOnly);
+    stream << quint32{1} << entry.reference_revision;
+    for (const auto &file : entry.references.files) {
+        const QFileInfo info(file.path);
+        stream << info.canonicalFilePath() << info.size()
+               << info.lastModified().toMSecsSinceEpoch()
+               << info.metadataChangeTime().toMSecsSinceEpoch();
+    }
+    return QString::fromLatin1(QCryptographicHash::hash(encoded, QCryptographicHash::Sha256).toHex());
+}
+
 QCoro::Task<std::vector<InstalledModelPackage>> Store::installedPackages() const
 {
-    co_return co_await database_task(database_path_, "list installed packages", Access::Read, [](Database &db) {
+    auto registrations = co_await database_task(database_path_, "list installed packages", Access::Read, [](Database &db) {
         const auto sql = QByteArray(package_columns) + " ORDER BY name COLLATE NOCASE, id";
         auto rows = db.prepare(sql.constData());
-        std::vector<InstalledModelPackage> result;
-        while (rows.next()) {
-            auto entry = read_package(rows);
-            entry.package.available = entry.references.available();
-            result.push_back(std::move(entry.package));
-        }
+        std::vector<Registration> result;
+        while (rows.next())
+            result.push_back(read_package(rows));
         return result;
     });
+
+    struct Observation {
+        InstalledPackageId id;
+        qint64 revision;
+        QString previous_key;
+        QString key;
+        QString descriptor;
+    };
+    const auto scan = QtConcurrent::run([registrations = std::move(registrations)]() mutable {
+        std::vector<InstalledModelPackage> packages;
+        std::vector<Observation> observations;
+        for (auto &entry : registrations) {
+            auto &package = entry.package;
+            package.available = entry.references.available();
+            if (!package.available)
+                package.observation = {};
+            else {
+                const auto fingerprint = observationKey(entry);
+                if (fingerprint != entry.observation_key) {
+                    package.observation = {};
+                    try {
+#ifdef GLORIOSUS_LOCAL_LLAMA
+                        if (package.layout.format == u"gguf" && !package.layout.architecture.startsWith(u"image-")) {
+                            LocalModelConfig model;
+                            model.id.model = key(package.id);
+                            for (const auto &file : entry.references.files) {
+                                if (file.component.role == u"weights")
+                                    model.files.append(file.path);
+                                else if (file.component.role == u"projector")
+                                    model.projector = file.path;
+                            }
+                            if (!model.files.isEmpty())
+                                package.observation = local_llama::observe_model(std::move(model), {});
+                        }
+#endif
+                        if (package.layout.architecture.startsWith(u"image-")) {
+                            const auto primary = std::ranges::find_if(entry.references.files, [](const auto &file) {
+                                return file.component.role == u"weights" || file.component.role == u"denoiser";
+                            });
+                            if (primary != entry.references.files.end()) {
+                                QFile file(primary->path);
+                                if (file.open(QIODevice::ReadOnly)) {
+                                    const auto metadata = image_generation::inspect_weights(file.read(1024 * 1024));
+                                    if (metadata.architecture && !metadata.encoder) {
+                                        OperationDescriptor operation;
+                                        operation.operation = Operation::Generate;
+                                        operation.combinations.push_back({{Modality::Text}, {}, {Modality::Image}});
+                                        package.observation.operations.push_back(std::move(operation));
+                                    }
+                                }
+                            }
+                        }
+                        if (package.layout.architecture.contains(u"whisper", Qt::CaseInsensitive) &&
+                            entry.references.files.size() == 1) {
+                            QFile file(entry.references.files.front().path);
+                            if (file.open(QIODevice::ReadOnly) && file.read(4) == QByteArrayLiteral("lmgg")) {
+                                OperationDescriptor operation;
+                                operation.operation = Operation::Transcribe;
+                                operation.combinations.push_back({{Modality::Audio}, {}, {Modality::Text}});
+                                package.observation.operations.push_back(std::move(operation));
+                                package.observation.metadata.insert("speech_header_verified", true);
+                            }
+                        }
+                    } catch (const std::exception &) {
+                        LFLOG_DEBUG << "Could not inspect local package metadata for " << key(package.id).toStdString();
+                    }
+                    package.observation.name.clear();
+                    observations.push_back({package.id, entry.reference_revision, entry.observation_key,
+                        fingerprint, catalog::encode(package.observation)});
+                }
+            }
+            packages.push_back(std::move(package));
+        }
+        return std::pair{std::move(packages), std::move(observations)};
+    });
+    auto [packages, observations] = co_await scan;
+    if (!observations.empty())
+        co_await database_task(database_path_, "cache local model observations", Access::Write,
+            [observations = std::move(observations)](Database &db) {
+                for (const auto &item : observations)
+                    db.write(R"sql(
+                        UPDATE installed_package SET observation = ?, observation_key = ?
+                        WHERE id = ? AND reference_revision = ? AND observation_key = ?
+                    )sql", item.descriptor, item.key, key(item.id), item.revision, item.previous_key);
+            });
+    co_return std::move(packages);
+}
+
+QCoro::Task<std::optional<ModelId>> Store::rename(InstalledPackageId id, QString name) const
+{
+    name = name.trimmed();
+    if (name.size() > 256 || !name.isValidUtf16() || name.contains(QChar::Null))
+        throw std::invalid_argument{"Invalid custom model name."};
+    co_return co_await database_task(database_path_, "name installed model variant", Access::Write,
+        [id, name](Database &db) -> std::optional<ModelId> {
+            db.write("UPDATE installed_package SET custom_name = ? WHERE id = ?", name, key(id));
+            if (!db.changes())
+                throw std::invalid_argument{"The installed model is no longer available."};
+            auto binding = db.prepare("SELECT provider_id, model_id FROM local_model WHERE package_id = ?", key(id));
+            if (binding.next())
+                return ModelId{{QUuid{binding.text(0)}}, binding.text(1)};
+            return std::nullopt;
+        });
+}
+
+QCoro::Task<void> Store::removeExternal(InstalledPackageId id, IModelService *models) const
+{
+    const auto binding = co_await database_task(database_path_, "find external registration", Access::Read,
+        [id](Database &db) -> std::optional<ModelId> {
+            const auto entry = read(db, id);
+            if (!entry || entry->package.origin == InstalledModelPackage::Origin::ManagedDownload)
+                throw std::invalid_argument{"Select an external registration."};
+            auto row = db.prepare("SELECT provider_id, model_id FROM local_model WHERE package_id = ?", key(id));
+            if (row.next())
+                return ModelId{{QUuid{row.text(0)}}, row.text(1)};
+            return std::nullopt;
+        });
+    if (binding) {
+        if (!models)
+            throw std::runtime_error{"The bound model service is unavailable."};
+        co_await models->removeExternalModel(*binding, id);
+    } else {
+        co_await database_task(database_path_, "remove external registration", Access::Write, [id](Database &db) {
+            db.write(R"sql(
+                DELETE FROM installed_package WHERE id = ? AND origin != 2
+                    AND NOT EXISTS (SELECT 1 FROM local_model WHERE package_id = ?)
+            )sql", key(id), key(id));
+            if (!db.changes())
+                throw std::invalid_argument{"The external registration changed."};
+        });
+    }
 }
 
 QCoro::Task<QMultiHash<QByteArray, QString>> Store::reusableArtifacts() const
@@ -232,10 +390,11 @@ QCoro::Task<std::optional<ModelFitPackage>> Store::resolveFit(InstalledPackageId
 }
 
 QCoro::Task<InstalledPackageId> Store::publishManaged(ModelPackage package, QString install_directory,
-    bool specialist) const
+    bool specialist, QString custom_name, ModelDescriptor evidence) const
 {
     co_return co_await database_task(database_path_, "publish managed package", Access::Write,
-        [package = std::move(package), install_directory = std::move(install_directory), root = root_, specialist](Database &db) {
+        [package = std::move(package), install_directory = std::move(install_directory), root = root_, specialist,
+         custom_name = std::move(custom_name), evidence = std::move(evidence)](Database &db) {
             if (!safePackageMember(install_directory) || package.layout.format.isEmpty() || package.layout.files.empty())
                 throw std::invalid_argument{"Invalid managed package layout."};
             const auto profile = QFileInfo(QFileInfo(root).absolutePath()).canonicalFilePath();
@@ -249,7 +408,8 @@ QCoro::Task<InstalledPackageId> Store::publishManaged(ModelPackage package, QStr
                 throw std::invalid_argument{"The completed package directory is outside the profile store."};
 
             Registration entry;
-            entry.package = {{QUuid::createUuid()}, package.name, InstalledModelPackage::Origin::ManagedDownload,
+            entry.package = {{QUuid::createUuid()}, evidence.name.isEmpty() ? package.name : evidence.name,
+                InstalledModelPackage::Origin::ManagedDownload,
                 package.id.model.repository.isValid() ? std::optional{package.id} : std::nullopt,
                 std::move(package.layout)};
             QSet<QString> paths;
@@ -302,6 +462,8 @@ QCoro::Task<InstalledPackageId> Store::publishManaged(ModelPackage package, QStr
                 }
             }
             insert(db, entry);
+            db.write("UPDATE installed_package SET custom_name = ?, evidence = ? WHERE id = ?",
+                custom_name, catalog::encode(evidence), key(entry.package.id));
             return entry.package.id;
         });
 }
@@ -315,7 +477,7 @@ class ModelHub final : public IModelHub {
 public:
     ModelHub(QString path, std::vector<std::unique_ptr<IModelRepository>> adapters,
         IEventSource *events, IModelService *models, std::vector<std::unique_ptr<ILocalModelRuntime>> runtimes)
-        : store_{path}, download_queue_{std::move(path),
+        : store_{path}, events_{events}, models_{models}, download_queue_{std::move(path),
               [this](ModelRepositoryId id) { return repository(id); }, events, models}
     {
         for (auto &adapter : adapters) {
@@ -342,7 +504,22 @@ public:
 
     QCoro::Task<std::vector<InstalledModelPackage>> installedPackages() override
     {
-        return store_.installedPackages();
+        auto packages = co_await store_.installedPackages();
+        if (models_ && !packages.empty()) {
+            const auto providers = co_await models_->providers();
+            for (const auto &provider : providers) {
+                if (provider.type != QLatin1String(embedded_llama_type))
+                    continue;
+                const auto records = co_await models_->modelRecords(provider.id);
+                for (const auto &record : records) {
+                    const InstalledPackageId id{QUuid{record.effective.metadata.value("installed_package").toString()}};
+                    const auto package = std::ranges::find(packages, id, &InstalledModelPackage::id);
+                    if (package != packages.end())
+                        package->deployment = record.effective;
+                }
+            }
+        }
+        co_return std::move(packages);
     }
 
     QCoro::Task<std::vector<ModelRepositoryInfo>> repositories() override
@@ -401,9 +578,9 @@ public:
             std::erase_if(packages, [&id, &result](const auto &package) {
                 return package.id.model != id || package.id.revision != result.revision || result.revision.isEmpty();
             });
-            std::erase_if(fit_packages_, [&id](const auto &group) { return group.front().id.model == id; });
+            std::erase_if(fit_packages_, [&id](const auto &group) { return group.model.id == id; });
             if (!packages.empty())
-                fit_packages_.push_front(std::move(packages));
+                fit_packages_.push_front({result.model, std::move(packages), result.revision, {}, {}});
             if (fit_packages_.size() > 32)
                 fit_packages_.pop_back();
         }
@@ -414,16 +591,47 @@ public:
         return download_queue_.enqueue(std::move(package));
     }
     QCoro::Task<ModelDownloadId> enqueueDiscoveryDownload(ModelPackageId package,
-        ModelFitRequest request, bool risk_acknowledged) override
+        ModelFitRequest, bool) override
     {
-        const auto runtime = std::ranges::find(runtimes_, request.runtime,
-            [](const auto &entry) { return entry.first; });
-        if (runtime == runtimes_.end() || runtime->second->discoveryPurposes().empty())
-            throw std::invalid_argument{"The discovery runtime is unavailable."};
+        return enqueueNamedDownload(std::move(package), {});
+    }
+    QCoro::Task<ModelDownloadId> enqueueNamedDownload(ModelPackageId package, QString name) override
+    {
         const auto adapter = repository(package.model.repository);
         auto manifest = co_await adapter->resolveDownload(package, {});
         if (manifest.package.id != package)
             throw std::invalid_argument{"The revision or package changed before installation."};
+        const RepositoryModel *published = manifest.evidence && manifest.evidence->id == package.model
+            ? &*manifest.evidence : nullptr;
+        if (!published) {
+            for (const auto &group : fit_packages_) {
+                if (group.model.id == package.model && group.revision == package.revision) {
+                    published = &group.model;
+                    break;
+                }
+            }
+        }
+        ModelDescriptor evidence;
+        evidence.name = (published && !published->name.isEmpty() ? published->name : manifest.package.name).left(256);
+        evidence.name.remove(QChar::Null);
+        if (!evidence.name.isValidUtf16())
+            evidence.name.clear();
+        evidence.metadata.insert("repository_name", adapter->info().name.left(128));
+        if (published) {
+            evidence.operations = published->advertised_operations;
+            evidence.metadata.insert("advertised_operation_source", int(published->advertised_operation_source));
+            evidence.metadata.insert("advertised_feature_source", int(published->advertised_feature_source));
+            evidence.metadata.insert("architecture_source", int(published->architecture_source));
+            if (published->architecture != ModelArchitecture::Unknown)
+                evidence.metadata.insert("mixture_of_experts", published->architecture == ModelArchitecture::MixtureOfExperts);
+        }
+        const auto &layout = manifest.package.layout;
+        if (layout.architecture.startsWith(u"image-"))
+            evidence.metadata.insert("package_runtime", QStringLiteral("image"));
+        else if (layout.architecture.contains(u"whisper", Qt::CaseInsensitive))
+            evidence.metadata.insert("package_runtime", QStringLiteral("whisper"));
+        else if (layout.format == u"gguf")
+            evidence.metadata.insert("package_runtime", QStringLiteral("llama"));
         const auto reusable = co_await store_.reusableArtifacts();
         try {
             packages::validateDownloadAdmission(QFileInfo(store_.root()).absolutePath(), manifest,
@@ -432,27 +640,7 @@ public:
             LFLOG_DEBUG << "Model Hub download admission rejected: " << error.what();
             throw;
         }
-        ModelFitPackage input{manifest.package.layout, {}, {}};
-        input.read_prefix = [adapter, package](ModelPackageFile file, qsizetype limit, std::stop_token stop) {
-            return adapter->artifactPrefix(package, std::move(file), limit, stop);
-        };
-        request.inspect_remote = true;
-        const auto fit = co_await runtime->second->estimateFit(std::move(input), std::move(request), {});
-        const auto comfortable = [](const std::optional<ModelMemoryFit> &value) {
-            return !value || value->status == ModelFitStatus::Fits;
-        };
-        const bool fits = fit.compatibility == Support::Supported &&
-            (fit.ram.status == ModelFitStatus::Fits ||
-             (fit.vram.status == ModelFitStatus::Fits && fit.gpu_host_ram &&
-                comfortable(fit.gpu_host_ram) && comfortable(fit.gpu_shared_memory)) ||
-             (fit.hybrid && fit.hybrid->ram.status == ModelFitStatus::Fits &&
-                fit.hybrid->vram.status == ModelFitStatus::Fits && comfortable(fit.hybrid->shared_memory)));
-        LFLOG_DEBUG << "Model Hub download admission: compatibility=" << int(fit.compatibility)
-                    << ", outside budget=" << fit.out_of_scope << ", comfortable plan=" << fits
-                    << ", risk acknowledged=" << risk_acknowledged;
-        if (fit.installation_blocked() || fit.out_of_scope || fit.compatibility == Support::Unsupported || (!fits && !risk_acknowledged))
-            throw std::invalid_argument{"The package failed download suitability revalidation."};
-        co_return co_await download_queue_.enqueue(std::move(package));
+        co_return co_await download_queue_.enqueue(std::move(package), std::move(name), std::move(evidence));
     }
     QCoro::Task<void> pauseDownload(ModelDownloadId job) override
     {
@@ -461,6 +649,25 @@ public:
     QCoro::Task<void> resumeDownload(ModelDownloadId job) override
     {
         return download_queue_.control(job, ModelDownloadStatus::State::Queued);
+    }
+    QCoro::Task<void> renameInstalledPackage(InstalledPackageId id, QString name) override
+    {
+        const auto binding = co_await store_.rename(id, std::move(name));
+        if (events_) {
+            emit events_->eventReceived(BackendEvent{BackendEvent::InstalledPackagesChanged{id}});
+            if (binding)
+                emit events_->eventReceived(BackendEvent{BackendEvent::ModelsChanged{binding->provider, *binding}});
+        }
+    }
+    QCoro::Task<void> removeExternalPackage(InstalledPackageId id) override
+    {
+        co_await store_.removeExternal(id, models_);
+        if (events_)
+            emit events_->eventReceived(BackendEvent{BackendEvent::InstalledPackagesChanged{id}});
+    }
+    QCoro::Task<void> deleteDownloadAttempt(ModelDownloadId job) override
+    {
+        return download_queue_.removeAttempt(job);
     }
     QCoro::Task<void> deleteDownload(InstalledPackageId package) override
     {
@@ -486,8 +693,8 @@ public:
         std::optional<ModelFitPackage> input;
         if (const auto *remote = std::get_if<ModelPackageId>(&package)) {
             for (const auto &group : fit_packages_) {
-                const auto found = std::ranges::find(group, *remote, &ModelPackage::id);
-                if (found != group.end()) {
+                const auto found = std::ranges::find(group.packages, *remote, &ModelPackage::id);
+                if (found != group.packages.end()) {
                     input = ModelFitPackage{found->layout, {}, {}};
                     break;
                 }
@@ -528,10 +735,12 @@ private:
     }
 
     packages::Store store_;
+    QPointer<IEventSource> events_;
+    IModelService *models_;
     std::vector<std::pair<ModelRepositoryId, std::shared_ptr<IModelRepository>>> adapters_;
     std::vector<std::pair<QString, std::unique_ptr<ILocalModelRuntime>>> runtimes_;
     packages::DownloadQueue download_queue_;
-    std::deque<std::vector<ModelPackage>> fit_packages_;
+    std::deque<RepositoryModelDetails> fit_packages_;
 };
 
 } // namespace

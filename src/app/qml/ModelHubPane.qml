@@ -3,6 +3,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtCore
 import QtQuick.Controls.Basic as Basic
 
 Pane {
@@ -10,11 +11,21 @@ Pane {
 
     required property ModelHubModel hub
     required property real uiScale
+    required property url preferencesUrl
+    signal modelSettingsRequested(string packageId)
 
     readonly property bool compact: availableWidth < 660 * uiScale
     property bool compactDetail: false
-    property bool variantsExpanded: false
-    property real sidebarWidth: 280
+    Settings {
+        id: hubSettings
+        location: pane.preferencesUrl
+        category: "modelHub"
+        property bool toolbarFolded: false
+        property real installedSidebarWidth: 320
+        property real downloadsSidebarWidth: 320
+    }
+    readonly property bool folded: discover && hubSettings.toolbarFolded
+    readonly property bool wideToolbar: availableWidth >= 900 * uiScale
     readonly property var detail: hub.detail
     readonly property var runtimeInfo: hub.runtimes.find(row => row.key === hub.runtime) ?? ({})
     readonly property var selected: hub.variants.find(row => row.key === hub.selectedVariant) ?? ({})
@@ -34,11 +45,17 @@ Pane {
     Component.onDestruction: hub?.setActive(false)
     Connections {
         target: pane.hub
+        function onDownloadPrepared(packageInfo) {
+            confirmation.packageInfo = packageInfo
+            const choice = packageInfo.choices.findIndex(item => item.variant === packageInfo.variant)
+            confirmVariant.currentIndex = Math.max(0, choice)
+            confirmation.open()
+        }
         function onSelectionChanged() {
             pane.compactDetail = pane.hub.selectedKey.length > 0
-            pane.variantsExpanded = false
             evidenceToggle.checked = false
             technical.checked = false
+            localTechnical.checked = false
             fileToggle.checked = false
             if (scroll.contentItem)
                 scroll.contentItem.contentY = 0
@@ -85,14 +102,25 @@ Pane {
         results.positionViewAtBeginning()
     }
     function reset() {
+        hub.resetDiscovery()
         applied = hub.defaultRules
         extras = { format: hub.defaultFormat }
         searchField.clear()
-        sortField.currentIndex = 0
+        sortField.currentIndex = Math.max(0, sortField.indexOfValue(0))
         hub.showUnsuitable = false
         submitSearch()
         focusSearch()
     }
+    function foldToolbar(fold: bool): void {
+        const position = results.contentY
+        hubSettings.toolbarFolded = fold
+        Qt.callLater(function() {
+            if (pane.discover && !pane.compactDetail)
+                results.contentY = Math.max(results.originY, Math.min(position,
+                    results.originY + Math.max(0, results.contentHeight - results.height)))
+        })
+    }
+
     property bool restoring: false
     function back() {
         restoring = true
@@ -110,7 +138,7 @@ Pane {
 
     Shortcut {
         sequence: "Escape"
-        enabled: pane.visible && pane.compactDetail && (pane.compact || pane.discover)
+        enabled: pane.visible && pane.compactDetail && libraryLayout.singlePane
                  && !hardware.visible && !confirmation.visible && !filtersDialog.visible
         onActivated: pane.back()
     }
@@ -143,8 +171,8 @@ Pane {
         required property var info
         Layout.alignment: Qt.AlignTop
         Layout.topMargin: 3 * pane.uiScale
-        Layout.preferredWidth: 60 * pane.uiScale
-        Layout.preferredHeight: 60 * pane.uiScale
+        Layout.preferredWidth: 46 * pane.uiScale
+        Layout.preferredHeight: 46 * pane.uiScale
         font.weight: Font.DemiBold
         font.pointSize: pane.font.pointSize * 1.75
         fontSizeMode: Text.Fit
@@ -288,6 +316,22 @@ Pane {
         }
     }
 
+    component LibraryIdentity: RowLayout {
+        id: libraryIdentity
+        required property var info
+        spacing: 5 * pane.uiScale
+        Repeater {
+            model: [{ glyph: libraryIdentity.info.sourceIcon, label: libraryIdentity.info.sourceName },
+                    { glyph: libraryIdentity.info.runtimeIcon, label: libraryIdentity.info.runtimeName }].filter(item => item.glyph)
+            delegate: ActionIcon {
+                required property var modelData
+                glyph: modelData.glyph
+                infoOnly: true
+                Accessible.name: modelData.label
+            }
+        }
+    }
+
     component CopyModelAction: ActionIcon {
         required property string modelKey
         required property string modelName
@@ -303,7 +347,7 @@ Pane {
         id: hubTab
         width: Math.min(implicitWidth, tabs.availableWidth / 3)
         horizontalPadding: (pane.compact ? 3 : 15) * pane.uiScale
-        verticalPadding: 10 * pane.uiScale
+        verticalPadding: (pane.folded ? 5 : 10) * pane.uiScale
         contentItem: Label {
             text: hubTab.text
             color: hubTab.checked ? pane.accent : pane.palette.windowText
@@ -355,13 +399,50 @@ Pane {
         opacity: enabled ? 1 : 0.55
     }
 
+    TextField {
+        id: searchField
+        parent: pane.folded ? foldedSearch : searchSlot
+        width: parent.width
+        objectName: "modelHubSearch"
+        Layout.fillWidth: true
+        Layout.preferredWidth: 410 * pane.uiScale
+        Layout.minimumWidth: 0
+        leftPadding: 40 * pane.uiScale
+        visible: pane.hub.searchOptions.name ?? false
+        placeholderText: qsTr("Search models")
+        Accessible.name: placeholderText
+        maximumLength: 256
+        onAccepted: pane.submitSearch()
+        onTextEdited: debounce.restart()
+        Timer {
+            id: debounce
+            interval: 350
+            onTriggered: if (pane.discover && pane.visible && !pane.compactDetail) pane.submitSearch()
+        }
+        background: Rectangle {
+            implicitHeight: (pane.folded ? 33 : 40) * pane.uiScale
+            color: pane.palette.base
+            border.width: (searchField.activeFocus ? 2 : 1) * pane.uiScale
+            border.color: searchField.activeFocus ? pane.palette.highlight : pane.outline
+            radius: pane.radius
+            HubIcon {
+                anchors.left: parent.left
+                anchors.leftMargin: 12 * pane.uiScale
+                anchors.verticalCenter: parent.verticalCenter
+                uiScale: pane.uiScale
+                extent: 20
+                glyph: "search"
+            }
+        }
+    }
+
     ColumnLayout {
         anchors.fill: parent
-        spacing: 10 * pane.uiScale
+        spacing: 5 * pane.uiScale
 
         GridLayout {
             Layout.fillWidth: true
-            columns: pane.compact ? 1 : 2
+            columns: 2
             rowSpacing: 2 * pane.uiScale
             Basic.TabBar {
                 id: tabs
@@ -380,9 +461,31 @@ Pane {
                 HubTab { text: qsTr("Downloads") }
             }
             RowLayout {
-                Layout.maximumWidth: pane.compact ? pane.availableWidth : pane.availableWidth * 0.46
+                Layout.maximumWidth: pane.compact ? pane.availableWidth : pane.availableWidth * (pane.folded ? 0.58 : 0.46)
                 Layout.alignment: Qt.AlignRight
                 spacing: 9 * pane.uiScale
+                Item {
+                    id: foldedSearch
+                    visible: pane.discover && pane.folded && pane.wideToolbar
+                    implicitWidth: 160 * pane.uiScale
+                    implicitHeight: searchField.implicitHeight
+                }
+                ActionIcon {
+                    visible: pane.discover && pane.folded
+                    glyph: "down"
+                    Accessible.name: qsTr("Expand discovery toolbar")
+                    hint: [searchField.text ? qsTr("Search · %1").arg(searchField.text) : "",
+                           qsTr("Filters (%1)").arg(pane.chips.length + (pane.hub.showUnsuitable ? 1 : 0))]
+                        .filter(Boolean).join("\n")
+                    onClicked: pane.foldToolbar(false)
+                }
+                Label {
+                    visible: pane.discover && pane.folded && (pane.chips.length > 0 || pane.hub.showUnsuitable || (!pane.wideToolbar && searchField.text.length > 0))
+                    text: (!pane.wideToolbar && searchField.text.length > 0 ? qsTr("Search active · ") : "")
+                        + qsTr("Filters (%1)").arg(pane.chips.length + (pane.hub.showUnsuitable ? 1 : 0))
+                    elide: Text.ElideRight
+                    Layout.minimumWidth: 0
+                }
                 FlatAction {
                     id: summary
                     Layout.fillWidth: true
@@ -390,10 +493,13 @@ Pane {
                     icon.source: "icons/processor.svg"
                     icon.width: 19 * pane.uiScale
                     icon.height: 19 * pane.uiScale
-                    text: [pane.deviceInfo?.key === "cpu" ? qsTr("CPU only") : pane.deviceInfo?.name ?? qsTr("Hardware"),
-                           pane.runtimeInfo.ram ? qsTr("%1 RAM").arg(pane.runtimeInfo.ram) : "",
-                           pane.deviceInfo?.vram ? qsTr("%1 VRAM").arg(pane.deviceInfo.vram) : ""].filter(Boolean).join(" · ")
-                    Accessible.name: qsTr("Hardware settings · %1").arg(text)
+                    readonly property string hardwareLabel: [
+                        pane.deviceInfo?.key === "cpu" ? qsTr("CPU only") : pane.deviceInfo?.name ?? qsTr("Hardware"),
+                        pane.runtimeInfo.ram ? qsTr("%1 RAM").arg(pane.runtimeInfo.ram) : "",
+                        pane.deviceInfo?.vram ? qsTr("%1 VRAM").arg(pane.deviceInfo.vram) : ""
+                    ].filter(Boolean).join(" · ")
+                    text: pane.compact ? "" : hardwareLabel
+                    Accessible.name: qsTr("Hardware settings · %1").arg(hardwareLabel)
                     onClicked: hardware.open()
                     RoundedToolTip {
                         uiScale: pane.uiScale
@@ -411,255 +517,155 @@ Pane {
                 }
             }
         }
-        Rectangle {
+        GridLayout {
+            visible: pane.discover && !pane.folded
             Layout.fillWidth: true
-            Layout.topMargin: -10 * pane.uiScale
-            implicitHeight: pane.uiScale
-            color: pane.outline
+            columns: pane.wideToolbar ? 2 : 1
+            rowSpacing: 4 * pane.uiScale
+            Item {
+                id: searchSlot
+                Layout.fillWidth: true
+                Layout.minimumWidth: 100 * pane.uiScale
+                implicitHeight: searchField.implicitHeight
+            }
+            RowLayout {
+                Layout.fillWidth: !pane.wideToolbar
+                Layout.minimumWidth: 0
+                spacing: 5 * pane.uiScale
+                HubSelector {
+                    id: repository
+                    uiScale: pane.uiScale
+                    Layout.preferredWidth: 180 * pane.uiScale
+                    objectName: "modelHubRepository"
+                    Accessible.name: qsTr("Repository")
+                    model: pane.hub.repositories
+                    textRole: "name"
+                    valueRole: "key"
+                    currentIndex: indexOfValue(pane.hub.repository)
+                    onActivated: pane.hub.setRepository(currentValue)
+                }
+                HubSelector {
+                    uiScale: pane.uiScale
+                    Layout.preferredWidth: 180 * pane.uiScale
+                    visible: pane.hub.purposes.length > 1
+                    Accessible.name: qsTr("Intended use")
+                    model: pane.hub.purposes
+                    textRole: "label"
+                    valueRole: "value"
+                    currentIndex: indexOfValue(pane.hub.purpose)
+                    onActivated: pane.hub.setPurpose(currentValue)
+                }
+                HubSelector {
+                    id: sortField
+                    uiScale: pane.uiScale
+                    Layout.preferredWidth: 190 * pane.uiScale
+                    objectName: "modelHubSort"
+                    Accessible.name: qsTr("Sort results")
+                    visible: (pane.hub.searchOptions.sorts ?? []).length > 0
+                    model: pane.hub.searchOptions.sorts ?? []
+                    textRole: "label"
+                    valueRole: "value"
+                    onActivated: pane.submitSearch()
+                }
+                Button {
+                    id: filtersButton
+                    Layout.minimumWidth: 0
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 140 * pane.uiScale
+                    icon.source: "icons/filters.svg"
+                    text: qsTr("Filters (%1)").arg(pane.chips.length + (pane.hub.showUnsuitable ? 1 : 0))
+                    enabled: pane.hub.repository.length > 0 && pane.hub.purpose.length > 0
+                    onClicked: filtersDialog.open()
+                    Accessible.description: [pane.hub.searchStatus.localFilters
+                        ? qsTr("Some filters are applied locally to repository results.") : "",
+                        pane.hub.searchStatus.partial ? qsTr("Coverage is limited to results returned within the selected discovery scope.") : ""]
+                        .filter(Boolean).join("\n")
+                    RoundedToolTip {
+                        uiScale: pane.uiScale
+                        visible: filtersButton.hovered || filtersButton.visualFocus
+                        text: [filtersButton.text, filtersButton.Accessible.description].filter(Boolean).join("\n")
+                    }
+                }
+                Button {
+                    text: qsTr("Reset")
+                    onClicked: pane.reset()
+                }
+                ActionIcon {
+                    glyph: "down"
+                    rotation: 180
+                    Accessible.name: qsTr("Collapse discovery toolbar")
+                    onClicked: pane.foldToolbar(true)
+                }
+            }
+        }
+
+        RowLayout {
+            visible: pane.discover && (!!pane.hub.searchStatus.error || !!pane.hub.searchStatus.retryInspection)
+            HubText { text: pane.hub.searchStatus.error ?? "" }
+            Button { text: qsTr("Retry"); onClicked: pane.hub.retrySearch() }
         }
         HubText {
             visible: text.length > 0
             text: pane.hub.error
         }
 
-        ResizableSidebar {
+        Item {
+            id: libraryLayout
             Layout.fillWidth: true
             Layout.fillHeight: true
-            uiScale: pane.uiScale
-            preferredWidth: pane.sidebarWidth
-            singlePane: pane.compact || pane.discover
-            showDetail: pane.compactDetail && pane.hub.selectedKey.length > 0
-            onWidthAdjusted: width => pane.sidebarWidth = width
+            readonly property bool singlePane: pane.discover || pane.availableWidth < 440 * pane.uiScale
+            readonly property bool showDetail: pane.compactDetail && pane.hub.selectedKey.length > 0
+            readonly property real savedWidth: pane.hub.tab === ModelHubModel.Downloads
+                ? hubSettings.downloadsSidebarWidth : hubSettings.installedSidebarWidth
 
-            sidebar: ColumnLayout {
+            function saveWidth(width: real): void {
+                const logical = Math.max(listHost.SplitView.minimumWidth,
+                    Math.min(width, listHost.SplitView.maximumWidth)) / pane.uiScale
+                if (pane.hub.tab === ModelHubModel.Downloads)
+                    hubSettings.downloadsSidebarWidth = logical
+                else if (pane.hub.tab === ModelHubModel.Installed)
+                    hubSettings.installedSidebarWidth = logical
+            }
+
+            SplitView {
+                id: librarySplit
                 anchors.fill: parent
-
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    visible: pane.hub.tab === ModelHubModel.Discover
-                    spacing: 12 * pane.uiScale
-
-                    GridLayout {
-                        Layout.fillWidth: true
-                        columns: pane.compact ? 1 : 2
-                        columnSpacing: 12 * pane.uiScale
-                        rowSpacing: 6 * pane.uiScale
-                        Basic.TextField {
-                            id: searchField
-                            objectName: "modelHubSearch"
-                            Layout.fillWidth: true
-                            Layout.preferredWidth: 410 * pane.uiScale
-                            Layout.minimumWidth: 0
-                            leftPadding: 40 * pane.uiScale
-                            visible: pane.hub.searchOptions.name ?? false
-                            placeholderText: qsTr("Search models")
-                            Accessible.name: placeholderText
-                            maximumLength: 256
-                            onAccepted: pane.submitSearch()
-                            onTextEdited: debounce.restart()
-                            onVisibleChanged: if (visible && !pane.restoring) Qt.callLater(pane.focusSearch)
-                            Timer {
-                                id: debounce
-                                interval: 350
-                                onTriggered: if (pane.discover && pane.visible && !pane.compactDetail) pane.submitSearch()
-                            }
-                            background: Rectangle {
-                                implicitHeight: 40 * pane.uiScale
-                                color: pane.palette.base
-                                border.width: (searchField.activeFocus ? 2 : 1) * pane.uiScale
-                                border.color: searchField.activeFocus ? pane.palette.highlight : pane.outline
-                                radius: pane.radius
-                                HubIcon {
-                                    anchors.left: parent.left
-                                    anchors.leftMargin: 12 * pane.uiScale
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    uiScale: pane.uiScale
-                                    extent: 20
-                                    glyph: "search"
-                                }
-                            }
-                        }
-                        GridLayout {
-                            Layout.fillWidth: true
-                            Layout.preferredWidth: 550 * pane.uiScale
-                            Layout.minimumWidth: 0
-                            columns: pane.availableWidth < 390 * pane.uiScale ? 2 : 3
-                            columnSpacing: 12 * pane.uiScale
-                            HubSelector {
-                                id: repository
-                                uiScale: pane.uiScale
-                                Layout.preferredWidth: 180 * pane.uiScale
-                                objectName: "modelHubRepository"
-                                Accessible.name: qsTr("Repository")
-                                model: pane.hub.repositories
-                                textRole: "name"
-                                valueRole: "key"
-                                currentIndex: indexOfValue(pane.hub.repository)
-                                onActivated: pane.hub.setRepository(currentValue)
-                            }
-                            HubSelector {
-                                uiScale: pane.uiScale
-                                Layout.preferredWidth: 180 * pane.uiScale
-                                visible: pane.hub.purposes.length > 1
-                                Accessible.name: qsTr("Intended use")
-                                model: pane.hub.purposes
-                                textRole: "label"
-                                valueRole: "value"
-                                currentIndex: indexOfValue(pane.hub.purpose)
-                                onActivated: pane.hub.setPurpose(currentValue)
-                            }
-                            HubSelector {
-                                id: sortField
-                                uiScale: pane.uiScale
-                                Layout.preferredWidth: 190 * pane.uiScale
-                                objectName: "modelHubSort"
-                                Accessible.name: qsTr("Sort results")
-                                visible: (pane.hub.searchOptions.sorts ?? []).length > 0
-                                model: pane.hub.searchOptions.sorts ?? []
-                                textRole: "label"
-                                valueRole: "value"
-                                onActivated: pane.submitSearch()
-                            }
-                            HubButton {
-                                id: filtersButton
-                                Layout.minimumWidth: 0
-                                Layout.fillWidth: true
-                                Layout.preferredWidth: 140 * pane.uiScale
-                                icon.source: "icons/filters.svg"
-                                text: qsTr("Filters (%1)").arg(pane.chips.length)
-                                enabled: pane.hub.repository.length > 0 && pane.hub.purpose.length > 0
-                                onClicked: filtersDialog.open()
-                                Accessible.description: [pane.hub.searchStatus.localFilters
-                                    ? qsTr("Some filters are applied locally to repository results.") : "",
-                                    pane.hub.searchStatus.partial ? qsTr("Coverage is limited to results returned within the selected discovery scope.") : ""]
-                                    .filter(Boolean).join("\n")
-                                RoundedToolTip {
-                                    uiScale: pane.uiScale
-                                    visible: filtersButton.hovered || filtersButton.visualFocus
-                                    text: [filtersButton.text, filtersButton.Accessible.description].filter(Boolean).join("\n")
-                                }
-                            }
-                        }
-                    }
-                    GridLayout {
-                        Layout.fillWidth: true
-                        columns: pane.compact ? 1 : 2
-                        ScrollView {
-                            id: activeFilters
-                            Layout.fillWidth: true
-                            Layout.minimumWidth: 0
-                            Layout.preferredHeight: Math.min(94 * pane.uiScale, chipFlow.implicitHeight)
-                            contentWidth: availableWidth
-                            contentHeight: chipFlow.implicitHeight
-                            clip: true
-                            Flow {
-                                id: chipFlow
-                                width: activeFilters.availableWidth
-                                spacing: 7 * pane.uiScale
-                                Repeater {
-                                    model: pane.chips
-                                    delegate: Basic.Button {
-                                        id: chip
-                                        required property var modelData
-                                        width: Math.min(implicitWidth, chipFlow.width)
-                                        horizontalPadding: 10 * pane.uiScale
-                                        verticalPadding: 5 * pane.uiScale
-                                        text: modelData.label
-                                        Accessible.name: qsTr("Remove %1 · %2").arg(modelData.label).arg(pane.stateLabels[modelData.state])
-                                        background: Rectangle {
-                                            radius: height / 2
-                                            color: Qt.tint(pane.palette.base, Qt.alpha(pane.palette.highlight, chip.hovered ? 0.24 : 0.15))
-                                            border.width: chip.visualFocus ? pane.uiScale : 0
-                                            border.color: pane.palette.highlight
-                                        }
-                                        contentItem: RowLayout {
-                                            spacing: 5 * pane.uiScale
-                                            HubIcon { uiScale: pane.uiScale; glyph: chip.modelData.state === 1 ? "check" : "deny"; extent: 14 }
-                                            Label { Layout.minimumWidth: 0; Layout.fillWidth: true; text: chip.text; elide: Text.ElideRight }
-                                            HubIcon { uiScale: pane.uiScale; glyph: "cancel"; extent: 14 }
-                                        }
-                                        RoundedToolTip {
-                                            uiScale: pane.uiScale
-                                            visible: chip.hovered || chip.visualFocus
-                                            text: chip.Accessible.name
-                                        }
-                                        onClicked: {
-                                            const update = {}
-                                            update[modelData.key] = ["format", "downloads", "minSize", "maxSize"].includes(modelData.key) ? "" : 0
-                                            if (pane.applied[modelData.key])
-                                                pane.applied = Object.assign({}, pane.applied, update)
-                                            else
-                                                pane.extras = Object.assign({}, pane.extras, update)
-                                            pane.submitSearch()
-                                        }
-                                    }
-                                }
-                                FlatAction {
-                                    text: qsTr("Reset")
-                                    palette.buttonText: pane.accent
-                                    onClicked: pane.reset()
-                                }
-                            }
-                        }
-                        Basic.Switch {
-                            id: unsuitable
-                            objectName: "modelHubUnsuitable"
-                            Layout.alignment: Qt.AlignRight
-                            Layout.maximumWidth: pane.availableWidth * (pane.compact ? 1 : 0.41)
-                            readonly property int hiddenCount: pane.hub.searchStatus.hidden ?? 0
-                            text: hiddenCount ? qsTr("Show unsuitable (%n hidden)", "", hiddenCount) : qsTr("Show unsuitable")
-                            padding: 4 * pane.uiScale
-                            spacing: 10 * pane.uiScale
-                            indicator: Rectangle {
-                                implicitWidth: 40 * pane.uiScale
-                                implicitHeight: 22 * pane.uiScale
-                                x: unsuitable.leftPadding
-                                anchors.verticalCenter: parent.verticalCenter
-                                radius: height / 2
-                                color: unsuitable.checked ? pane.palette.highlight : Qt.alpha(pane.palette.windowText, 0.3)
-                                border.width: unsuitable.visualFocus ? 2 * pane.uiScale : 0
-                                border.color: pane.palette.windowText
-                                Rectangle {
-                                    width: 16 * pane.uiScale
-                                    height: width
-                                    radius: width / 2
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    x: 3 * pane.uiScale + unsuitable.visualPosition * (parent.width - width - 6 * pane.uiScale)
-                                    color: unsuitable.checked ? pane.palette.highlightedText : pane.palette.base
-                                }
-                            }
-                            contentItem: Label {
-                                leftPadding: unsuitable.indicator.width + unsuitable.spacing
-                                text: unsuitable.text
-                                wrapMode: Text.Wrap
-                                verticalAlignment: Text.AlignVCenter
-                            }
-                            checked: pane.hub.showUnsuitable
-                            onToggled: pane.hub.showUnsuitable = checked
-                            RoundedToolTip {
-                                uiScale: pane.uiScale
-                                visible: unsuitable.hovered || unsuitable.visualFocus
-                                text: unsuitable.text + "\n" + qsTr("Include incompatible and over-budget results within the selected purpose.")
-                            }
-                        }
-                    }
-                    Button {
-                        visible: !!pane.hub.searchStatus.error || !!pane.hub.searchStatus.retryInspection
-                        text: qsTr("Retry")
-                        onClicked: pane.hub.retrySearch()
-                    }
-                    HubText {
-                        visible: text.length > 0
-                        text: pane.hub.searchStatus.error ?? ""
+                visible: !libraryLayout.singlePane
+                orientation: Qt.Horizontal
+                handle: Rectangle {
+                    implicitWidth: 9 * pane.uiScale
+                    activeFocusOnTab: true
+                    Accessible.role: Accessible.Slider
+                    Accessible.name: qsTr("Sidebar width")
+                    Keys.onLeftPressed: libraryLayout.saveWidth(listHost.width - 12 * pane.uiScale)
+                    Keys.onRightPressed: libraryLayout.saveWidth(listHost.width + 12 * pane.uiScale)
+                    color: activeFocus || SplitHandle.hovered || SplitHandle.pressed ? pane.palette.mid : pane.palette.window
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: pane.uiScale
+                        height: parent.height
+                        color: pane.palette.mid
                     }
                 }
-
-                Button {
-                    visible: pane.discover && !!pane.hub.searchStatus.more && !pane.hub.searchStatus.busy
-                        && !pane.hub.searchStatus.error
-                    text: qsTr("Load more")
-                    onClicked: pane.hub.loadMore()
+                onResizingChanged: if (!resizing && visible) libraryLayout.saveWidth(listHost.width)
+                Item {
+                    id: listHost
+                    SplitView.minimumWidth: Math.min(196 * pane.uiScale, librarySplit.width * 0.42)
+                    SplitView.maximumWidth: Math.max(SplitView.minimumWidth,
+                        librarySplit.width - detailHost.SplitView.minimumWidth - 9 * pane.uiScale)
+                    SplitView.preferredWidth: libraryLayout.savedWidth * pane.uiScale
                 }
+                Item {
+                    id: detailHost
+                    SplitView.fillWidth: true
+                    SplitView.minimumWidth: Math.min(248 * pane.uiScale, librarySplit.width * 0.54)
+                }
+            }
+
+            ColumnLayout {
+                parent: libraryLayout.singlePane ? libraryLayout : listHost
+                visible: !libraryLayout.singlePane || !libraryLayout.showDetail
+                anchors.fill: parent
 
                 BusyIndicator {
                     Layout.alignment: Qt.AlignHCenter
@@ -695,14 +701,22 @@ Pane {
                     clip: true
                     ScrollBar.vertical: ScrollBar { id: resultsBar }
                     cacheBuffer: 180 * pane.uiScale
-                    footer: HubText {
+                    footer: ColumnLayout {
                         width: results.width
-                        readonly property bool loading: pane.discover && results.count > 0 && !!pane.hub.searchStatus.busy
-                        height: loading ? implicitHeight : 0
-                        visible: loading
-                        horizontalAlignment: Text.AlignHCenter
-                        text: pane.hub.searchStatus.checking ? qsTr("Checking variant sizes…")
-                            : qsTr("Loading more models…")
+                        visible: pane.discover
+                        HubText {
+                            visible: pane.discover && results.count > 0 && !!pane.hub.searchStatus.busy
+                            horizontalAlignment: Text.AlignHCenter
+                            text: pane.hub.searchStatus.checking ? qsTr("Checking variant sizes…")
+                                : qsTr("Loading more models…")
+                        }
+                        Button {
+                            Layout.alignment: Qt.AlignHCenter
+                            visible: pane.discover && !!pane.hub.searchStatus.more && !pane.hub.searchStatus.busy
+                                && !pane.hub.searchStatus.error
+                            text: qsTr("Load more")
+                            onClicked: pane.hub.loadMore()
+                        }
                     }
                     spacing: 12 * pane.uiScale
                     delegate: Column {
@@ -731,11 +745,10 @@ Pane {
                             width: resultRow.width
                             padding: 16 * pane.uiScale
                             verticalPadding: 13 * pane.uiScale
-                            implicitHeight: Math.max(148 * pane.uiScale, implicitContentHeight + topPadding + bottomPadding)
+                            implicitHeight: Math.max(110 * pane.uiScale, implicitContentHeight + topPadding + bottomPadding)
                             readonly property var info: resultRow.rowCard ?? ({})
                             readonly property var choices: info.choices ?? []
-                            property string chosen: ""
-                            readonly property int choice: Math.max(0, choices.findIndex(item => item.variant === (chosen || info.activeVariant)))
+                            readonly property int choice: Math.max(0, choices.findIndex(item => item.variant === info.selectedVariant))
                             readonly property var variant: choices[choice] ?? ({})
                             Accessible.name: resultRow.rowLabel
                             Accessible.description: info.evidence ?? ""
@@ -743,8 +756,6 @@ Pane {
                             onClicked: {
                                 results.currentIndex = resultRow.index
                                 pane.hub.select(resultRow.rowKey)
-                                if (variant.variant)
-                                    pane.hub.selectVariant(variant.variant)
                                 backButton.forceActiveFocus()
                             }
                             background: Surface {
@@ -752,7 +763,7 @@ Pane {
                                 focused: card.visualFocus
                             }
                             contentItem: GridLayout {
-                                columns: pane.compact ? 1 : 3
+                                columns: card.availableWidth < 430 * pane.uiScale ? 1 : 2
                                 columnSpacing: 16 * pane.uiScale
                                 rowSpacing: 10 * pane.uiScale
                                 RowLayout {
@@ -779,12 +790,15 @@ Pane {
                                                 font.weight: Font.DemiBold
                                                 textFormat: Text.PlainText
                                                 text: card.info.title || resultRow.rowLabel
+                                                wrapMode: Text.Wrap
+                                                maximumLineCount: 2
+                                                Accessible.name: text
                                                 elide: Text.ElideRight
                                                 HoverHandler { id: titleHover }
                                                 RoundedToolTip {
                                                     uiScale: pane.uiScale
                                                     visible: titleHover.hovered
-                                                    text: resultRow.rowKey
+                                                    text: card.info.title || resultRow.rowLabel
                                                 }
                                             }
                                             ActionIcon {
@@ -807,12 +821,16 @@ Pane {
                                             }
                                             Item { Layout.fillWidth: true; Layout.preferredWidth: 0 }
                                         }
-                                        HubText {
-                                            text: card.info.publisher ?? ""
-                                            visible: !!text
-                                            maximumLineCount: 1
-                                            elide: Text.ElideRight
-                                            opacity: 0.74
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            LibraryIdentity { info: card.info }
+                                            HubText {
+                                                text: card.info.publisher ?? ""
+                                                visible: !!text
+                                                maximumLineCount: 1
+                                                elide: Text.ElideRight
+                                                opacity: 0.74
+                                            }
                                         }
                                         HubText {
                                             text: card.info.description ?? ""
@@ -831,15 +849,9 @@ Pane {
                                         }
                                     }
                                 }
-                                Rectangle {
-                                    visible: !pane.compact
-                                    Layout.fillHeight: true
-                                    implicitWidth: pane.uiScale
-                                    color: pane.outline
-                                }
                                 ColumnLayout {
-                                    Layout.preferredWidth: 254 * pane.uiScale
-                                    Layout.maximumWidth: pane.compact ? card.availableWidth : 254 * pane.uiScale
+                                    Layout.preferredWidth: 212 * pane.uiScale
+                                    Layout.maximumWidth: card.availableWidth < 430 * pane.uiScale ? card.availableWidth : 234 * pane.uiScale
                                     Layout.minimumWidth: 0
                                     Layout.fillWidth: pane.compact
                                     Layout.alignment: Qt.AlignVCenter
@@ -849,21 +861,6 @@ Pane {
                                         text: card.choices.length ? card.variant.quickFit ?? ""
                                             : card.info.reason || card.info.quickFit || ""
                                         horizontalAlignment: Text.AlignHCenter
-                                    }
-                                    HubSelector {
-                                        id: variantChoice
-                                        uiScale: pane.uiScale
-                                        Layout.preferredHeight: Math.max(33 * pane.uiScale, implicitContentHeight + verticalPadding * 2)
-                                        visible: card.choices.length > 0
-                                        model: card.choices
-                                        textRole: "display"
-                                        recommended: card.variant.recommended ?? false
-                                        hint: [card.variant.display, recommended ? qsTr("Recommended variant") : "", card.variant.variant]
-                                            .filter(Boolean).join("\n")
-                                        Accessible.name: qsTr("Variant · %1").arg(resultRow.rowLabel)
-                                        Accessible.description: hint
-                                        onActivated: card.chosen = card.choices[currentIndex].variant
-                                        currentIndex: card.choice < card.choices.length ? card.choice : 0
                                     }
                                     Flow {
                                         id: compatibility
@@ -889,6 +886,21 @@ Pane {
                                                     : compatibility.width - compatibility.spacing - indicatorList.itemAt(0).implicitWidth
                                             }
                                         }
+                                    }
+                                    HubSelector {
+                                        id: variantChoice
+                                        uiScale: pane.uiScale
+                                        Layout.preferredHeight: Math.max(33 * pane.uiScale, implicitContentHeight + verticalPadding * 2)
+                                        visible: card.choices.length > 0
+                                        model: card.choices
+                                        textRole: "display"
+                                        recommended: card.variant.recommended ?? false
+                                        hint: [card.variant.display, recommended ? qsTr("Recommended variant") : "", card.variant.variant]
+                                            .filter(Boolean).join("\n")
+                                        Accessible.name: qsTr("Variant · %1").arg(resultRow.rowLabel)
+                                        Accessible.description: hint
+                                        onActivated: pane.hub.chooseVariant(resultRow.rowKey, card.choices[currentIndex].variant)
+                                        currentIndex: card.choice < card.choices.length ? card.choice : 0
                                     }
                                     RowLayout {
                                         Layout.fillWidth: true
@@ -933,20 +945,13 @@ Pane {
                                         }
                                     }
                                     HubButton {
-                                        Layout.fillWidth: true
-                                        visible: !card.variant.action && !card.variant.indicators?.length
-                                        text: qsTr("Review variants")
-                                        onClicked: card.click()
-                                    }
-                                    HubButton {
                                         id: downloadButton
                                         primary: !card.variant.action
                                         icon.source: primary ? "icons/download.svg" : "icons/check.svg"
                                         Layout.fillWidth: true
                                         Layout.minimumWidth: 0
-                                        visible: !!card.variant.variant && (!!card.variant.action || !!card.variant.indicators?.length)
-                                            && card.variant.tab !== ModelHubModel.Downloads
-                                        enabled: !!card.variant.action || (!!card.variant.possible && !pane.detail.actionBusy)
+                                        visible: card.variant.tab !== ModelHubModel.Downloads
+                                        enabled: !pane.detail.actionBusy
                                         text: card.variant.action || qsTr("Download")
                                         Accessible.description: card.variant.tooltip ?? ""
                                         RoundedToolTip {
@@ -954,21 +959,12 @@ Pane {
                                             visible: downloadButton.hovered || downloadButton.visualFocus
                                             text: card.variant.tooltip ?? ""
                                         }
-                                        onClicked: {
-                                            if (card.variant.action) {
-                                                pane.hub.followPackage(resultRow.rowKey, card.variant.variant)
-                                                return
-                                            }
-                                            confirmation.entry = resultRow.rowKey
-                                            confirmation.revision = card.info.revision
-                                            confirmation.variant = card.variant.variant
-                                            confirmation.summary = qsTr("%1 · %2\nEstimated installed size %3\nAdditional download estimate %4")
-                                                .arg(resultRow.rowLabel).arg(card.variant.name).arg(card.variant.size)
-                                                .arg(card.variant.additional)
-                                            confirmation.components = card.variant.files ?? []
-                                            confirmation.risk = card.variant.risk ?? ""
-                                            confirmation.open()
-                                        }
+                                        onClicked: pane.hub.prepareDownload(resultRow.rowKey, card.variant.variant ?? "")
+                                    }
+                                    FlatAction {
+                                        Layout.fillWidth: true
+                                        text: qsTr("Review variants")
+                                        onClicked: card.click()
                                     }
                                 }
                             }
@@ -995,7 +991,7 @@ Pane {
                                 results.currentIndex = resultRow.index
                                 pane.hub.select(resultRow.rowKey)
                                 pane.compactDetail = true
-                                if (pane.compact)
+                                if (libraryLayout.singlePane)
                                     backButton.forceActiveFocus()
                             }
                             background: Surface {
@@ -1009,12 +1005,6 @@ Pane {
                                 RowLayout {
                                     Layout.fillWidth: true
                                     spacing: 8 * pane.uiScale
-                                    HubIcon {
-                                        visible: libraryRow.width > 160 * pane.uiScale
-                                        uiScale: pane.uiScale
-                                        glyph: pane.hub.tab === ModelHubModel.Installed ? "models" : "download"
-                                        extent: 19
-                                    }
                                     Heading {
                                         text: resultRow.rowLabel
                                         maximumLineCount: 2
@@ -1031,13 +1021,20 @@ Pane {
                                         visible: !!libraryRow.summary.deleteKey
                                         enabled: !pane.detail.actionBusy
                                         glyph: "trash"
-                                        Accessible.name: qsTr("Delete downloaded model %1").arg(resultRow.rowLabel)
+                                        Accessible.name: libraryRow.summary.external ? qsTr("Remove registration") : qsTr("Delete download")
                                         onClicked: {
                                             deleteConfirmation.packageKey = libraryRow.summary.deleteKey
+                                            deleteConfirmation.external = libraryRow.summary.external ?? false
+                                            deleteConfirmation.attempt = libraryRow.summary.attempt ?? false
                                             deleteConfirmation.description = resultRow.rowLabel + "\n" + resultRow.rowSubtitle
                                             deleteConfirmation.open()
                                         }
                                     }
+                                }
+                                LibraryIdentity { info: libraryRow.summary }
+                                FactList {
+                                    facts: libraryRow.summary.badges ?? []
+                                    evidence: libraryRow.summary.evidence ?? ""
                                 }
                                 HubText {
                                     visible: !!text
@@ -1079,8 +1076,10 @@ Pane {
                 }
             }
 
-            detail: ScrollView {
+            ScrollView {
                 id: scroll
+                parent: libraryLayout.singlePane ? libraryLayout : detailHost
+                visible: !libraryLayout.singlePane || libraryLayout.showDetail
                 objectName: "modelHubDetail"
                 anchors.fill: parent
                 clip: true
@@ -1093,7 +1092,7 @@ Pane {
 
                     FlatAction {
                         id: backButton
-                        visible: pane.compact || pane.discover
+                        visible: libraryLayout.singlePane
                         text: qsTr("Back to list")
                         icon.source: "icons/chevron-left.svg"
                         icon.width: 16 * pane.uiScale
@@ -1116,35 +1115,51 @@ Pane {
                             Layout.fillWidth: true
                             spacing: 14 * pane.uiScale
                             PublisherTile {
-                                visible: !!pane.detail.presentation && scroll.availableWidth > 330 * pane.uiScale
+                                visible: pane.discover && !!pane.detail.presentation && scroll.availableWidth > 330 * pane.uiScale
                                 info: pane.detail.presentation ?? ({})
-                            }
-                            HubIcon {
-                                visible: !pane.discover && scroll.availableWidth > 260 * pane.uiScale
-                                uiScale: pane.uiScale
-                                glyph: pane.hub.tab === ModelHubModel.Installed ? "models" : "download"
-                                extent: 30
                             }
                             ColumnLayout {
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 0
                                 spacing: 4 * pane.uiScale
-                                Heading {
-                                    text: pane.detail.title ?? ""
-                                    font.pointSize: pane.font.pointSize * 1.27
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Heading {
+                                        text: pane.detail.title ?? ""
+                                        font.pointSize: pane.font.pointSize * 1.27
+                                        wrapMode: Text.Wrap
+                                    }
+                                    ActionIcon {
+                                        id: renameButton
+                                        visible: pane.hub.tab === ModelHubModel.Installed && pane.detail.customName !== undefined
+                                        glyph: "pencil"
+                                        Accessible.name: qsTr("Rename model")
+                                        onClicked: renameModel.editSelection(renameButton)
+                                    }
                                 }
                                 HubText {
                                     visible: !!text
-                                    text: pane.detail.publisher || pane.detail.source || pane.detail.variant || ""
+                                    text: pane.detail.publisher || pane.detail.variant || ""
                                     opacity: 0.76
                                 }
                             }
                         }
-                        Button {
-                            id: renameButton
-                            visible: pane.detail.customName !== undefined
-                            text: qsTr("Set custom name")
-                            onClicked: renameModel.editSelection(renameButton)
+                        LibraryIdentity {
+                            visible: !pane.discover
+                            info: pane.detail.presentation ?? ({})
+                        }
+                        FlatAction {
+                            visible: pane.hub.tab === ModelHubModel.Installed && pane.detail.customName !== undefined
+                            text: qsTr("Open model settings")
+                            onClicked: pane.modelSettingsRequested(pane.hub.selectedKey)
+                        }
+                        HubText {
+                            visible: !!text
+                            text: pane.detail.readiness ?? ""
+                        }
+                        HubText {
+                            visible: !!text
+                            text: pane.detail.presentation?.unsupported ?? ""
                         }
                         HubText {
                             visible: !!text
@@ -1184,12 +1199,23 @@ Pane {
                         }
                         Disclosure {
                             id: technical
-                            visible: !!pane.detail.revision
+                            visible: pane.discover && !!pane.detail.revision
                             text: qsTr("Technical details")
                         }
                         HubText {
                             visible: technical.visible && technical.checked
                             text: [qsTr("Revision %1").arg(pane.detail.revision ?? ""), ...(pane.detail.technical ?? [])].join("\n")
+                        }
+                        Disclosure {
+                            id: localTechnical
+                            visible: !pane.discover && !!pane.detail.originalName
+                            text: qsTr("Technical details")
+                        }
+                        HubText {
+                            visible: localTechnical.visible && localTechnical.checked
+                            text: [pane.detail.originalName ?? "", pane.detail.source ?? "",
+                                   pane.detail.variant ?? "", pane.detail.revision ?? "",
+                                   ...(pane.detail.files ?? []).map(file => file.name)].filter(Boolean).join("\n")
                         }
                         HubText {
                             visible: !!text
@@ -1214,11 +1240,11 @@ Pane {
                         GridLayout {
                             Layout.fillWidth: true
                             Layout.minimumWidth: 0
-                            columns: scroll.availableWidth < 570 * pane.uiScale ? 1 : 2
+                            columns: scroll.availableWidth < 620 * pane.uiScale ? 1 : 3
                             columnSpacing: 12 * pane.uiScale
                             rowSpacing: 9 * pane.uiScale
                             HubSelector {
-                                Layout.preferredWidth: 390 * pane.uiScale
+                                Layout.preferredWidth: 240 * pane.uiScale
                                 uiScale: pane.uiScale
                                 visible: pane.hub.variants.length > 0
                                 model: pane.hub.variants
@@ -1249,71 +1275,16 @@ Pane {
                                 primary: !pane.detail.action
                                 icon.source: primary ? "icons/download.svg" : "icons/chevron-right.svg"
                                 objectName: "modelHubInstall"
-                                visible: pane.discover && !!pane.hub.selectedVariant
-                                enabled: !!pane.detail.action || (!!pane.detail.possible && !pane.detail.fitBusy && !pane.detail.actionBusy)
+                                visible: pane.discover && !!pane.hub.selectedKey
+                                enabled: !pane.detail.actionBusy
                                 text: pane.detail.action || qsTr("Download…")
-                                onClicked: {
-                                    if (pane.detail.action) {
-                                        pane.hub.followPackage(pane.hub.selectedKey, pane.hub.selectedVariant)
-                                        return
-                                    }
-                                    confirmation.entry = pane.hub.selectedKey
-                                    confirmation.revision = pane.detail.revision ?? ""
-                                    confirmation.variant = pane.hub.selectedVariant
-                                    confirmation.summary = qsTr("%1 · %2\nEstimated installed size %3\nAdditional download estimate %4")
-                                        .arg(pane.detail.title).arg(pane.selected.label)
-                                        .arg(pane.detail.total).arg(pane.detail.additional)
-                                    confirmation.components = pane.detail.files ?? []
-                                    confirmation.risk = pane.detail.risk ?? ""
-                                    confirmation.open()
-                                }
+                                onClicked: pane.hub.prepareDownload(pane.hub.selectedKey, pane.hub.selectedVariant)
                             }
                         }
                         HubText {
-                            visible: !(pane.detail.fitBusy ?? false) && !pane.hub.variants.length
-                            text: (pane.detail.hiddenVariants ?? 0) > 0 ? qsTr("All variants are unsuitable for these assumptions.")
-                                : pane.detail.restricted ? qsTr("Access is restricted. Check your repository credentials.")
-                                : (pane.detail.packageReason || qsTr("No installable variants are available."))
-                        }
-                        FlatAction {
-                            Layout.maximumWidth: Math.max(0, scroll.availableWidth - 32 * pane.uiScale)
-                            visible: pane.hub.variants.length > 1
-                            text: pane.variantsExpanded ? qsTr("Hide variants") : qsTr("Show all variants (%1)").arg(pane.hub.variants.length)
-                            onClicked: pane.variantsExpanded = !pane.variantsExpanded
-                        }
-                        Repeater {
-                            model: pane.variantsExpanded ? pane.hub.variants : []
-                            delegate: Basic.ItemDelegate {
-                                id: variant
-                                required property var modelData
-                                Layout.fillWidth: true
-                                Layout.minimumWidth: 0
-                                padding: 10 * pane.uiScale
-                                background: Surface {
-                                    selected: variant.highlighted
-                                    over: variant.hovered
-                                    focused: variant.visualFocus
-                                }
-                                highlighted: pane.hub.selectedVariant === modelData.key
-                                text: qsTr("%1 · %2 · %3").arg(modelData.label).arg(modelData.size).arg(modelData.plan)
-                                contentItem: Label {
-                                    text: variant.text
-                                    textFormat: Text.PlainText
-                                    wrapMode: Text.Wrap
-                                    color: pane.palette.text
-                                }
-                                onClicked: pane.hub.selectVariant(modelData.key)
-                            }
-                        }
-                        HubText {
-                            visible: (pane.detail.hiddenVariants ?? 0) > 0
-                            text: qsTr("%n unsuitable variant(s) hidden", "", pane.detail.hiddenVariants ?? 0)
-                        }
-                        FlatAction {
-                            visible: (pane.detail.hiddenVariants ?? 0) > 0
-                            Layout.maximumWidth: Math.max(0, scroll.availableWidth - 32 * pane.uiScale)
-                            text: qsTr("Show unsuitable variants")
-                            onClicked: pane.hub.showUnsuitable = true
+                            visible: !pane.detail.busy && !pane.detail.actionBusy && !pane.hub.variants.length
+                            text: pane.detail.restricted ? qsTr("Access is restricted. Check your repository credentials.")
+                                : (pane.detail.packageReason || qsTr("No downloadable variants are available."))
                         }
                     }
 
@@ -1440,6 +1411,20 @@ Pane {
                                 text: qsTr("Cancel download")
                                 onClicked: pane.hub.controlDownload("cancel")
                             }
+                            HubButton {
+                                width: Math.min(implicitWidth, parent.width)
+                                visible: !!pane.detail.deleteKey
+                                enabled: !pane.detail.actionBusy
+                                icon.source: "icons/trash.svg"
+                                text: qsTr("Delete")
+                                onClicked: {
+                                    deleteConfirmation.packageKey = pane.detail.deleteKey
+                                    deleteConfirmation.description = pane.detail.title
+                                    deleteConfirmation.external = false
+                                    deleteConfirmation.attempt = true
+                                    deleteConfirmation.open()
+                                }
+                            }
                         }
                     }
                 }
@@ -1518,9 +1503,11 @@ Pane {
         objectName: "modelHubDeleteConfirmation"
         property string packageKey
         property string description
+        property bool external: false
+        property bool attempt: false
         anchors.centerIn: parent
         width: Math.min(pane.width - 16 * pane.uiScale, 450 * pane.uiScale)
-        title: qsTr("Delete downloaded model?")
+        title: external ? qsTr("Remove external registration?") : attempt ? qsTr("Delete download attempt?") : qsTr("Delete downloaded model?")
         modal: true
         standardButtons: Dialog.Yes | Dialog.Cancel
         contentItem: ScrollView {
@@ -1535,7 +1522,9 @@ Pane {
                 id: deleteMessage
                 width: deleteMessageView.contentWidth
                 text: deleteConfirmation.description + "\n\n" +
-                    qsTr("This permanently deletes the downloaded files and removes the model from this profile.")
+                    (deleteConfirmation.external ? qsTr("The original files will stay in their current location.")
+                    : deleteConfirmation.attempt ? qsTr("The attempt and its partial files will be removed.")
+                    : qsTr("This permanently deletes the downloaded files and removes the model from this profile."))
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
             }
@@ -1546,54 +1535,65 @@ Pane {
     Dialog {
         id: confirmation
         objectName: "modelHubInstallConfirmation"
-        property string entry
-        property string revision
-        property string variant
-        property string summary
-        property string risk
-        property var components: []
-        onOpened: riskAcknowledgement.checked = false
+        property var packageInfo: ({ choices: [] })
+        readonly property var choice: packageInfo.choices[confirmVariant.currentIndex] ?? ({})
+        readonly property var components: choice.files ?? []
+        onOpened: confirmationName.clear()
         anchors.centerIn: parent
         width: Math.min(pane.width - 16 * pane.uiScale, 560 * pane.uiScale)
-        title: qsTr("Install model package")
+        title: qsTr("Confirm model download")
         modal: true
         standardButtons: Dialog.Ok | Dialog.Cancel
-        Binding {
-            target: confirmation.standardButton(Dialog.Ok)
-            property: "enabled"
-            when: target !== null
-            value: !confirmation.risk.length || riskAcknowledgement.checked
-        }
-        contentItem: ColumnLayout {
-            Label {
-                Layout.fillWidth: true
-                text: [confirmation.summary, qsTr("Revision %1").arg(confirmation.revision),
-                       confirmation.components.some(file => file.reuse)
-                           ? qsTr("If a reusable file is unavailable, the queue can download it from its listed source.")
-                           : "", confirmation.risk].filter(Boolean).join("\n")
-                textFormat: Text.PlainText
-                wrapMode: Text.Wrap
-            }
-            ListView {
-                visible: count > 0
-                Layout.fillWidth: true
-                Layout.preferredHeight: Math.min(175 * pane.uiScale, contentHeight)
-                clip: true
-                model: confirmation.components
-                ScrollBar.vertical: ScrollBar {}
-                delegate: DetailFile {
-                    required property var modelData
-                    width: ListView.view.width
-                    file: modelData
+        height: Math.min(implicitHeight, pane.height - 16 * pane.uiScale)
+        contentItem: ScrollView {
+            id: confirmationScroll
+            implicitHeight: confirmationContent.implicitHeight
+            contentWidth: availableWidth
+            clip: true
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+
+            ColumnLayout {
+                id: confirmationContent
+                width: confirmationScroll.availableWidth
+                Label {
+                    Layout.fillWidth: true
+                    text: [confirmation.packageInfo.title ?? "",
+                           confirmation.packageInfo.entry !== confirmation.packageInfo.title ? (confirmation.packageInfo.entry ?? "") : "",
+                           qsTr("Revision %1").arg(confirmation.packageInfo.revision ?? ""),
+                           qsTr("Total package size · %1").arg(confirmation.choice.size ?? qsTr("Unknown")),
+                           qsTr("Estimated transfer size · %1").arg(confirmation.choice.additional ?? qsTr("Unknown")),
+                           confirmation.components.some(file => file.reuse)
+                               ? qsTr("Transfer size can increase if a reusable component is unavailable.") : "",
+                           confirmation.choice.risk ?? ""].filter(Boolean).join("\n")
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                }
+                HubSelector {
+                    id: confirmVariant
+                    uiScale: pane.uiScale
+                    Layout.fillWidth: true
+                    model: confirmation.packageInfo.choices
+                    textRole: "display"
+                    Accessible.name: qsTr("Variant")
+                    onActivated: pane.hub.chooseVariant(confirmation.packageInfo.entry, confirmation.choice.variant)
+                }
+                TextField {
+                    id: confirmationName
+                    Layout.fillWidth: true
+                    placeholderText: confirmation.packageInfo.title ?? ""
+                    Accessible.name: qsTr("Custom model name")
+                    maximumLength: 256
+                }
+                Repeater {
+                    model: confirmation.components
+                    delegate: DetailFile {
+                        required property var modelData
+                        file: modelData
+                    }
                 }
             }
-            CheckBox {
-                id: riskAcknowledgement
-                visible: !!confirmation.risk.length
-                text: qsTr("I understand the model may fail to load")
-            }
         }
-        onAccepted: pane.hub.install(entry, revision, variant, riskAcknowledgement.checked)
+        onAccepted: pane.hub.install(packageInfo.entry, packageInfo.revision, choice.variant, true, confirmationName.text)
     }
 
     Dialog {
@@ -1724,6 +1724,14 @@ Pane {
             ColumnLayout {
                 width: filterScroll.availableWidth
                 spacing: 6 * pane.uiScale
+
+                Switch {
+                    Layout.fillWidth: true
+                    objectName: "modelHubUnsuitable"
+                    text: qsTr("Show unsuitable")
+                    checked: pane.hub.showUnsuitable
+                    onToggled: pane.hub.showUnsuitable = checked
+                }
 
                 Button {
                     text: qsTr("Clear all")

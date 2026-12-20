@@ -1,4 +1,5 @@
 #include "download_queue.h"
+#include "catalog_values.h"
 
 #include "hugging_face_repository.h"
 #include "package_transfer.h"
@@ -14,6 +15,7 @@
 #include <QLockFile>
 #include <QPromise>
 #include <QTimer>
+#include <QCoroTimer>
 #include <QtConcurrentRun>
 
 namespace gloriosus::packages {
@@ -29,7 +31,7 @@ QString uuid(const QUuid &id) { return id.toString(QUuid::WithoutBraces); }
 
 constexpr auto columns = R"sql(SELECT id, repository, entry, revision, variant, state, sequence,
     installed, error, checksums_missing, runtime_provider, runtime_model, binding_error,
-    commit_started, existing_only, bytes_received, bytes_total, rowid FROM model_download_job)sql";
+    commit_started, existing_only, bytes_received, bytes_total, rowid, custom_name, evidence FROM model_download_job)sql";
 
 ModelDownloadStatus status_from(const Statement &row)
 {
@@ -47,6 +49,9 @@ ModelDownloadStatus status_from(const Statement &row)
     status.bytes_received = quint64(row.integer64(15));
     if (!row.isNull(16))
         status.bytes_total = quint64(row.integer64(16));
+    status.custom_name = row.text(18);
+    if (!row.text(19).isEmpty())
+        status.evidence = catalog::decode_descriptor({}, row.text(19));
     return status;
 }
 
@@ -226,11 +231,12 @@ QCoro::Task<void> DownloadQueue::persist(Job &job, std::optional<State> checkpoi
     });
 }
 
-QCoro::Task<DownloadQueue::Job> DownloadQueue::createJob(ModelPackageId package, bool existing_only)
+QCoro::Task<DownloadQueue::Job> DownloadQueue::createJob(ModelPackageId package, bool existing_only,
+    QString custom_name, ModelDescriptor evidence)
 {
     LFLOG_DEBUG << "Creating or locating model download, model=" << qHash(package.model.entry)
                 << " variant=" << qHash(package.variant);
-    co_return co_await database_task(database_, "enqueue model download", Access::Write, [package, existing_only](Database &db) {
+    co_return co_await database_task(database_, "enqueue model download", Access::Write, [package, existing_only, custom_name = std::move(custom_name), evidence = std::move(evidence)](Database &db) {
         auto pending = db.prepare(R"sql(
             SELECT id FROM model_download_job WHERE repository = ? AND entry = ? AND revision = ?
                 AND variant = ? AND state NOT IN (5, 7)
@@ -246,11 +252,13 @@ QCoro::Task<DownloadQueue::Job> DownloadQueue::createJob(ModelPackageId package,
         ModelDownloadStatus status;
         status.id = {QUuid::createUuid()};
         status.package = package;
+        status.custom_name = custom_name;
+        status.evidence = evidence;
         db.write(R"sql(
-            INSERT INTO model_download_job(id, repository, entry, revision, variant, state, existing_only)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO model_download_job(id, repository, entry, revision, variant, state, existing_only, custom_name, evidence)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         )sql", uuid(status.id.value), uuid(package.model.repository.value), package.model.entry, package.revision,
-            package.variant, int(State::Queued), int(existing_only));
+            package.variant, int(State::Queued), int(existing_only), custom_name, catalog::encode(evidence));
         auto order = db.prepare("SELECT last_insert_rowid()");
         if (!order.next())
             throw std::runtime_error{"Cannot read download job order."};
@@ -258,7 +266,7 @@ QCoro::Task<DownloadQueue::Job> DownloadQueue::createJob(ModelPackageId package,
     });
 }
 
-QCoro::Task<ModelDownloadId> DownloadQueue::enqueue(ModelPackageId package)
+QCoro::Task<ModelDownloadId> DownloadQueue::enqueue(ModelPackageId package, QString custom_name, ModelDescriptor evidence)
 {
     LFLOG_DEBUG << "Enqueue model download for repository " << uuid(package.model.repository.value).toStdString();
     co_await restore();
@@ -279,7 +287,10 @@ QCoro::Task<ModelDownloadId> DownloadQueue::enqueue(ModelPackageId package)
         repository_(package.model.repository);
     }
 
-    auto job = co_await createJob(std::move(package), false);
+    custom_name = custom_name.trimmed();
+    if (custom_name.size() > 256 || !custom_name.isValidUtf16() || custom_name.contains(QChar::Null))
+        throw std::invalid_argument{"Invalid custom model name."};
+    auto job = co_await createJob(std::move(package), false, std::move(custom_name), std::move(evidence));
     const auto id = job.status.id;
     LFLOG_DEBUG << "Queue model download job " << uuid(id.value).toStdString();
     auto [existing, inserted] = jobs_.try_emplace(id.value, std::move(job));
@@ -369,6 +380,41 @@ QCoro::Task<void> DownloadQueue::remove(InstalledPackageId package)
     LFLOG_DEBUG << "Deleted managed model package " << key(package).toStdString();
 }
 
+QCoro::Task<void> DownloadQueue::removeAttempt(ModelDownloadId id)
+{
+    co_await restore();
+    auto found = jobs_.find(id.value);
+    if (closing_ || found == jobs_.end() || found->second.removing)
+        throw std::invalid_argument{"Unknown download attempt."};
+    auto &job = found->second;
+    const auto state = job.status.state;
+    if (state != State::Paused && state != State::Failed && state != State::Cancelled)
+        throw std::invalid_argument{"The download attempt is still running."};
+    job.removing = true;
+    try {
+        // Cancellation is visible before the worker has released its staging files.
+        while (active_ == id || discarding_ == id || job.updating)
+            co_await QCoro::sleepFor(std::chrono::milliseconds{20});
+        if (job.status.state != state)
+            throw std::invalid_argument{"The download attempt changed before deletion."};
+        const TransferPaths paths{store_.root(), QFileInfo(QFileInfo(database_).absolutePath()).canonicalFilePath(), id, {}};
+        const auto cleanup = QtConcurrent::run([paths] { discardStaging(paths); });
+        co_await cleanup;
+        co_await database_task(database_, "delete model download attempt", Access::Write, [id, state](Database &db) {
+            db.write("DELETE FROM model_download_job WHERE id = ? AND state = ?", uuid(id.value), int(state));
+            if (!db.changes())
+                throw std::runtime_error{"The download attempt changed before deletion."};
+        });
+    } catch (...) {
+        job.removing = false;
+        schedule();
+        throw;
+    }
+    jobs_.erase(found);
+    if (events_)
+        emit events_->eventReceived(BackendEvent{BackendEvent::ModelDownloadChanged{id}});
+}
+
 QCoro::Task<void> DownloadQueue::control(ModelDownloadId id, State next)
 {
     co_await restore();
@@ -380,17 +426,39 @@ QCoro::Task<void> DownloadQueue::control(ModelDownloadId id, State next)
     }
     auto &job = found->second;
     const auto state = job.status.state;
-    if (closing_ || state == State::Installing || state == State::Installed || state == State::Cancelled ||
-        state == next || (job.commit_started && next != State::Queued) || (next == State::Queued && state != State::Paused && state != State::Failed) ||
-        (next == State::Paused && !transferring(state)))
+    if (closing_ || job.removing || job.updating || state == State::Installing || state == State::Installed ||
+        state == next || (job.commit_started && next != State::Queued) ||
+        (next == State::Queued && state != State::Paused && state != State::Failed && state != State::Cancelled) ||
+        (next == State::Paused && state != State::Downloading && state != State::Verifying) ||
+        (next == State::Cancelled && !transferring(state)))
         co_return;
+    if (state == State::Cancelled && std::ranges::any_of(jobs_, [&](const auto &entry) {
+            const auto &other = entry.second.status;
+            return other.id != id && other.package == job.status.package && other.state != State::Cancelled &&
+                other.state != State::Installed;
+        }))
+        throw std::invalid_argument{"Another download attempt already exists."};
+    if (state == State::Cancelled) {
+        job.status.bytes_received = 0;
+        job.status.bytes_total.reset();
+    }
     if (id == active_ && next != State::Queued) {
         accept_progress_ = false;
         stop_.request_stop();
     }
+    job.updating = true;
+    const auto previous_error = std::exchange(job.status.error, {});
     job.status.state = next;
-    job.status.error.clear();
-    co_await persist(job);
+    try {
+        co_await persist(job);
+    } catch (...) {
+        job.status.state = state;
+        job.status.error = previous_error;
+        job.updating = false;
+        schedule();
+        throw;
+    }
+    job.updating = false;
     if (next == State::Cancelled)
         job.discard = true;
     changed(job);
@@ -413,16 +481,17 @@ QCoro::Task<void> DownloadQueue::pump()
 {
     while (!closing_) {
         const auto candidate = std::ranges::find_if(jobs_, [](const auto &entry) {
-            return entry.second.discard || entry.second.status.state == State::Queued;
+            return !entry.second.removing && !entry.second.updating &&
+                (entry.second.discard || entry.second.status.state == State::Queued);
         });
         if (candidate == jobs_.end())
             co_return;
         auto &job = candidate->second;
         if (std::exchange(job.discard, false)) {
             // Deletion can erase a completed job while staging cleanup is suspended.
-            const bool completed = job.status.state == State::Installed;
             const TransferPaths paths{store_.root(), QFileInfo(QFileInfo(database_).absolutePath()).canonicalFilePath(),
                 job.status.id, {}};
+            discarding_ = job.status.id;
             try {
                 LFLOG_DEBUG << "Discard staging for job " << uuid(job.status.id.value).toStdString();
                 const auto discard = QtConcurrent::run([paths] { discardStaging(paths); });
@@ -430,8 +499,8 @@ QCoro::Task<void> DownloadQueue::pump()
             } catch (const std::exception &) {
                 LFLOG_ERROR << "Could not safely remove the download staging directory";
             }
-            if (completed)
-                continue;
+            discarding_ = {};
+            continue;
         }
         if (closing_ || job.status.state != State::Queued)
             continue;
@@ -464,7 +533,6 @@ QCoro::Task<void> DownloadQueue::pump()
             }
         }
         accept_progress_ = false;
-        active_ = {};
         if (job.status.state == State::Failed) {
             try {
                 co_await persist(job);
@@ -473,6 +541,7 @@ QCoro::Task<void> DownloadQueue::pump()
             }
             changed(job);
         }
+        active_ = {};
     }
 }
 
@@ -562,7 +631,7 @@ QCoro::Task<void> DownloadQueue::run(Job &job)
         !verified->package.layout.architecture.startsWith(u"image-");
     LFLOG_DEBUG << "Publishing model package, job=" << uuid(id.value).toStdString();
     const auto installed = co_await store_.publishManaged(std::move(verified->package),
-        pinned ? paths.specialist_folder : installDirectory(paths), bool(pinned));
+        pinned ? paths.specialist_folder : installDirectory(paths), bool(pinned), job.status.custom_name, job.status.evidence);
     job.status.installed = installed;
     if (events_)
         emit events_->eventReceived(BackendEvent{BackendEvent::InstalledPackagesChanged{installed}});

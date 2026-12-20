@@ -454,9 +454,33 @@ GgufModel inspect_model(LocalModelConfig model, LoadOptions options, const Execu
     const auto context_key = architecture.toByteArray() + ".context_length";
     if (const auto training = unsigned_value(first.get(), context_key.constData()); training && *training > 0)
         descriptor.training_context_tokens = training;
-    if (const auto text = string_value(first.get(), "tokenizer.chat_template"); !text.empty())
+    if (const auto experts = unsigned_value(first.get(), (architecture.toByteArray() + ".expert_count").constData());
+        experts && *experts > 1)
+        descriptor.metadata.insert("mixture_of_experts", true);
+    if (const auto text = string_value(first.get(), "tokenizer.chat_template"); !text.empty()) {
         descriptor.metadata.insert("chat_template_sha256", QString::fromLatin1(
             QCryptographicHash::hash(text, QCryptographicHash::Sha256).toHex()));
+        if (text.contains("tool_calls") || text.contains("<tool_call>"))
+            descriptor.metadata.insert("tool_template_clue", true);
+        if (text.contains("<think>") || text.contains("enable_thinking") || text.contains("reasoning_content"))
+            descriptor.metadata.insert("reasoning_template_clue", true);
+    }
+    const auto tokens = gguf_find_key(first.get(), "tokenizer.ggml.tokens");
+    if (tokens >= 0 && gguf_get_kv_type(first.get(), tokens) == GGUF_TYPE_ARRAY &&
+        gguf_get_arr_type(first.get(), tokens) == GGUF_TYPE_STRING) {
+        const auto count = gguf_get_arr_n(first.get(), tokens);
+        for (size_t index = 0; index < count; ++index) {
+            if (index % 1024 == 0)
+                check_interrupted(context);
+            const QByteArrayView token{gguf_get_arr_str(first.get(), tokens, index)};
+            if (token == "<tool_call>" || token == "<|tool_call|>")
+                descriptor.metadata.insert("tool_template_clue", true);
+            else if (token == "<think>" || token == "</think>" || token == "<|thinking|>")
+                descriptor.metadata.insert("reasoning_template_clue", true);
+            if (descriptor.metadata.contains("tool_template_clue") && descriptor.metadata.contains("reasoning_template_clue"))
+                break;
+        }
+    }
     if (model.projector) {
         const auto projection = read(*model.projector);
         require(projector(projection.get()), "The registered projector is not a GGUF projector.");
@@ -486,6 +510,13 @@ GgufModel inspect_model(LocalModelConfig model, LoadOptions options, const Execu
 }
 
 } // namespace
+
+ModelDescriptor observe_model(LocalModelConfig model, const ExecutionContext &context)
+{
+    initialize_logging();
+    GgufMemoryInfo memory;
+    return inspect_model(std::move(model), {}, context, &memory).descriptor;
+}
 
 bool supports_projector_type(const QString &name)
 {

@@ -93,6 +93,7 @@ qt_add_qml_module(gloriosus-ui
         qml/icons/assistants.svg
         qml/icons/new-chat.svg
         qml/icons/notes.svg
+        qml/icons/pencil.svg
         qml/icons/private-chat.svg
         qml/icons/send.svg
         qml/icons/stop.svg

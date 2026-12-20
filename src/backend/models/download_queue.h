@@ -27,8 +27,9 @@ public:
     QCoro::Task<void> restore();
     QCoro::Task<void> shutdown();
     QCoro::Task<std::vector<ModelDownloadStatus>> snapshots();
-    QCoro::Task<ModelDownloadId> enqueue(ModelPackageId package);
+    QCoro::Task<ModelDownloadId> enqueue(ModelPackageId package, QString custom_name = {}, ModelDescriptor evidence = {});
     QCoro::Task<void> remove(InstalledPackageId package);
+    QCoro::Task<void> removeAttempt(ModelDownloadId id);
     QCoro::Task<void> control(ModelDownloadId job, ModelDownloadStatus::State state);
 
 private:
@@ -39,10 +40,13 @@ private:
         bool commit_started = false;
         bool existing_only = false;
         qint64 order = 0;
+        bool removing = false;
+        bool updating = false;
     };
 
     QCoro::Task<void> restoreJobs();
-    QCoro::Task<Job> createJob(ModelPackageId package, bool existing_only);
+    QCoro::Task<Job> createJob(ModelPackageId package, bool existing_only, QString custom_name = {},
+        ModelDescriptor evidence = {});
     QCoro::Task<void> persist(Job &job, std::optional<ModelDownloadStatus::State> checkpoint = {});
     QCoro::Task<void> pump();
     QCoro::Task<void> run(Job &job);
@@ -60,7 +64,7 @@ private:
     std::optional<QCoro::Task<void>> pump_task_;
     QThread thread_;
     QObject *worker_;
-    ModelDownloadId active_;
+    ModelDownloadId active_, discarding_;
     std::stop_source stop_;
     bool accept_progress_ = false;
     bool scheduled_ = false;

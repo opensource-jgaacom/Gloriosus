@@ -338,12 +338,17 @@ Opening details loads the manifest. Explicit size filters also check manifests
 in bounded batches. Verify fit reads bounded GGUF ranges for the selected
 variant and assesses device placement under the configured workload. The
 default view includes unverified candidates and Show unsuitable reveals
-excluded candidates within the selected scope. The download confirmation
-requires acknowledgement for tight or unknown estimates. Before enqueue the
-backend resolves the displayed revision and variant again and checks runtime
-evidence and transfer admission. Installed packages and downloads remain
-available without a discovery integration. Native imports stay in Models and
-specialist downloads stay in Settings.
+excluded candidates within the selected scope. Download resolves the
+manifest directly from a result card or its details. One confirmation lists
+the package components, transfer estimate and any fit warnings, and accepts an
+optional display name. The backend checks the pinned manifest and transfer
+prerequisites independently of estimated runtime fit. A download records its
+publisher evidence and display name in the profile database and carries them
+into the installed variant. Local metadata inspection runs on a worker and
+caches observations against the registered files. Runtime settings and
+capability overrides live in Settings → Models. The Installed and Downloads
+tabs remain available without a discovery integration. Native imports stay
+in Models and specialist downloads stay in Settings.
 
 The embedded load worker checks the actual registered files and current
 memory independently before substantial allocation. Existing residency
