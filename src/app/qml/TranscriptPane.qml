@@ -378,6 +378,7 @@ Pane {
         id: deleteDialog
         parent: Overlay.overlay
         anchors.centerIn: parent
+        width: Math.min(parent?.width ?? pane.width, 420 * pane.uiScale)
         modal: true
         title: qsTr("Delete transcript session?")
         standardButtons: Dialog.Ok | Dialog.Cancel
@@ -385,9 +386,20 @@ Pane {
             pane.details = false
             pane.transcript.remove()
         }
-        Label {
-            text: qsTr("This removes the session’s audio and documents. Exported copies are kept.")
-            wrapMode: Text.Wrap
+        contentItem: ScrollView {
+            id: deleteMessageView
+            implicitHeight: deleteMessage.implicitHeight
+            contentWidth: Math.max(0, deleteDialog.width - deleteDialog.leftPadding - deleteDialog.rightPadding)
+            contentHeight: deleteMessage.implicitHeight
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+            clip: true
+
+            Label {
+                id: deleteMessage
+                width: deleteMessageView.contentWidth
+                text: qsTr("This removes the session’s audio and documents. Exported copies are kept.")
+                wrapMode: Text.Wrap
+            }
         }
     }
 

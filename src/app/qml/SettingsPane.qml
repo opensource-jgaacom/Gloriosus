@@ -123,13 +123,14 @@ Pane {
             id: securityInfoScroll
             implicitHeight: Math.min(securityInfoCopy.implicitHeight,
                                      (securityInfo.overlay?.height ?? pane.height) * 0.6)
-            contentWidth: availableWidth
+            contentWidth: Math.max(0, securityInfo.width - securityInfo.leftPadding - securityInfo.rightPadding)
+            contentHeight: securityInfoCopy.implicitHeight
             ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
             clip: true
 
             Label {
                 id: securityInfoCopy
-                width: securityInfoScroll.availableWidth
+                width: securityInfoScroll.contentWidth
                 text: qsTr("Red means Gloriosus can access this path. This is normal and expected when you run a non-Flatpak build directly without a sandbox. The app usually runs with your account’s permissions. If a model-driven tool can use those permissions, a malicious prompt or a rogue agent could cause it to read or disclose credentials, shell history, or private files. A sandbox can limit that access. Flatpak results depend on the permissions granted to this installation. For the Flatpak home row, red means the check found access beyond app data and KDE desktop integration. Green means the listed path was unavailable or the home check found no broader access. The home row identifies any readable KDE settings separately.")
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
@@ -164,9 +165,20 @@ Pane {
             pane.permissionsReset = false
             pane.approvals.resetGrants()
         }
-        contentItem: Label {
-            text: qsTr("Tools will ask again the next time they need one of these permissions.")
-            wrapMode: Text.Wrap
+        contentItem: ScrollView {
+            id: resetPermissionsMessageView
+            implicitHeight: resetPermissionsMessage.implicitHeight
+            contentWidth: Math.max(0, resetPermissions.width - resetPermissions.leftPadding - resetPermissions.rightPadding)
+            contentHeight: resetPermissionsMessage.implicitHeight
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+            clip: true
+
+            Label {
+                id: resetPermissionsMessage
+                width: resetPermissionsMessageView.contentWidth
+                text: qsTr("Tools will ask again the next time they need one of these permissions.")
+                wrapMode: Text.Wrap
+            }
         }
     }
 
@@ -409,15 +421,17 @@ Pane {
                         width: content.availableWidth
                         spacing: 12 * pane.uiScale
 
-                        RowLayout {
+                        Row {
                             id: sectionHeading
                             Layout.fillWidth: true
+                            Layout.preferredWidth: 0
                             Layout.margins: 12 * pane.uiScale
                             spacing: 6 * pane.uiScale
 
                             Label {
-                                Layout.maximumWidth: Math.max(0, sectionHeading.width -
-                                    (securityInfoButton.visible ? securityInfoButton.implicitWidth + sectionHeading.spacing : 0))
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: Math.min(implicitWidth, Math.max(0, sectionHeading.width -
+                                    (securityInfoButton.visible ? securityInfoButton.width + sectionHeading.spacing : 0)))
                                 text: pane.sectionName
                                 font.bold: true
                                 font.pointSize: pane.font.pointSize * 1.35
@@ -426,6 +440,7 @@ Pane {
 
                             ToolButton {
                                 id: securityInfoButton
+                                anchors.verticalCenter: parent.verticalCenter
                                 visible: pane.section === "security"
                                 icon.source: "icons/info.svg"
                                 icon.width: 18 * pane.uiScale
@@ -433,8 +448,6 @@ Pane {
                                 Accessible.name: qsTr("About Security checks")
                                 onClicked: securityInfo.open()
                             }
-
-                            Item { Layout.fillWidth: true }
                         }
 
                         Frame {

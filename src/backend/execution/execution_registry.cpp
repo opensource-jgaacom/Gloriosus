@@ -2,6 +2,7 @@
 
 #include "../models/catalog_values.h"
 
+#include <gloriosus/imagegenerationlimits.h>
 #include <gloriosus/logging.h>
 
 #include <algorithm>
@@ -37,9 +38,16 @@ ExecutionId Registry::registerExecution(Policy policy)
     if (budget.attempts == 0 || budget.attempts > 256 || budget.per_attempt_output_tokens == 0 ||
         budget.per_attempt_output_tokens > 1'000'000 || budget.output_tokens == 0 || budget.output_tokens > 1'000'000)
         reject("attempt count or output token budget is out of range");
-    if (budget.request_bytes <= 0 || budget.request_bytes > 8 * 1024 * 1024 ||
-        budget.response_bytes <= 0 || budget.response_bytes > 16 * 1024 * 1024)
-        reject("request or response byte budget is out of range");
+    if (budget.request_bytes <= 0 || budget.request_bytes > 8 * 1024 * 1024)
+        reject("request byte budget is out of range");
+    const bool local_image = policy.purpose == Purpose::Image &&
+        policy.storage == StoragePolicy::MemoryOnly && policy.external_endpoints.empty();
+    const auto max_response_bytes = local_image ? image_generation::max_image_response_bytes : 16 * 1024 * 1024;
+    if (budget.response_bytes <= 0 || budget.response_bytes > max_response_bytes) {
+        LFLOG_DEBUG << "Execution response byte budget rejected, purpose=" << int(policy.purpose)
+                    << ", requested=" << budget.response_bytes << ", maximum=" << max_response_bytes;
+        reject("response byte budget is out of range");
+    }
     if (budget.tool_calls > 64 || budget.tool_bytes < 0 || budget.tool_bytes > 4 * 1024 * 1024 ||
         budget.tool_duration <= 0ms || budget.tool_duration > 60s || policy.tools.size() > 32)
         reject("tool permissions or budgets are out of range");

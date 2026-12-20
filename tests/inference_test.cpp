@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <fstream>
 #include <functional>
+#include <gloriosus/imagegenerationlimits.h>
 #include <gloriosus/itoolprovider.h>
 #include <iostream>
 #include <stdexcept>
@@ -45,6 +46,41 @@ void expect(bool condition, const char *description)
 {
     if (!condition)
         throw std::runtime_error{description};
+}
+
+void check_image_execution_budget()
+{
+    execution::Registry registry;
+    const ModelId model{{QUuid::createUuid()}, QStringLiteral("image-model")};
+    execution::Policy policy;
+    policy.models = {model};
+    policy.purpose = execution::Purpose::Image;
+    policy.storage = StoragePolicy::MemoryOnly;
+    policy.budget.duration = 1h;
+    policy.budget.response_bytes = image_generation::max_image_response_bytes;
+    const auto id = registry.registerExecution(policy);
+    {
+        auto lease = registry.acquire(id, model);
+        lease.charge(InferenceId{QUuid::createUuid()}, 1);
+    }
+    registry.retire(id);
+
+    const auto rejected = [&] {
+        try {
+            registry.retire(registry.registerExecution(policy));
+        } catch (const std::invalid_argument &) {
+            return true;
+        }
+        return false;
+    };
+    ++policy.budget.response_bytes;
+    expect(rejected(), "Image execution accepted a response budget larger than the maximum frame.");
+    --policy.budget.response_bytes;
+    policy.external_endpoints = {QUrl(QStringLiteral("https://example.test/"))};
+    expect(rejected(), "Image execution with an external endpoint accepted the local frame budget.");
+    policy.external_endpoints.clear();
+    policy.purpose = execution::Purpose::Chat;
+    expect(rejected(), "Chat execution accepted the local image response budget.");
 }
 
 class Fixture {
@@ -1272,6 +1308,7 @@ int main(int argc, char **argv)
                 {}, std::move(parts)));
             return 0;
         }
+        check_image_execution_budget();
         QCoro::waitFor(check_translation(directory.filePath(QStringLiteral("translate.sqlite3"))));
         QCoro::waitFor(check_transcript_formatting(directory.filePath(QStringLiteral("cleanup.sqlite3"))));
         QCoro::waitFor(check_inference(directory.filePath(QStringLiteral("test.sqlite3"))));

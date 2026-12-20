@@ -502,7 +502,7 @@ public:
         policy.storage = StoragePolicy::MemoryOnly;
         policy.suppress_content_logging = true;
         policy.budget.duration = std::chrono::hours(1);
-        policy.budget.response_bytes = quint64(max_image_pixels) * 4;
+        policy.budget.response_bytes = max_image_response_bytes;
         const auto execution_id = executions_.registerExecution(std::move(policy));
         const auto retire = qScopeGuard([this, execution_id] { executions_.retire(execution_id); });
         auto lease = executions_.acquire(execution_id, id);

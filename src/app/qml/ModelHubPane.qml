@@ -1523,11 +1523,22 @@ Pane {
         title: qsTr("Delete downloaded model?")
         modal: true
         standardButtons: Dialog.Yes | Dialog.Cancel
-        contentItem: Label {
-            text: deleteConfirmation.description + "\n\n" +
-                  qsTr("This permanently deletes the downloaded files and removes the model from this profile.")
-            textFormat: Text.PlainText
-            wrapMode: Text.Wrap
+        contentItem: ScrollView {
+            id: deleteMessageView
+            implicitHeight: deleteMessage.implicitHeight
+            contentWidth: Math.max(0, deleteConfirmation.width - deleteConfirmation.leftPadding - deleteConfirmation.rightPadding)
+            contentHeight: deleteMessage.implicitHeight
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+            clip: true
+
+            Label {
+                id: deleteMessage
+                width: deleteMessageView.contentWidth
+                text: deleteConfirmation.description + "\n\n" +
+                    qsTr("This permanently deletes the downloaded files and removes the model from this profile.")
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+            }
         }
         onAccepted: pane.hub.deleteDownload(packageKey)
     }

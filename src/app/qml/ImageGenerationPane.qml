@@ -379,14 +379,26 @@ Pane {
         property string projectKey
         property string projectName
         title: qsTr("Delete image project?")
+        width: Math.min(pane.width, 360 * pane.uiScale)
         anchors.centerIn: parent
         modal: true
         standardButtons: Dialog.Ok | Dialog.Cancel
         onAccepted: pane.generation.deleteProject(projectKey)
-        contentItem: Label {
-            text: qsTr("Delete “%1” and its generated images?").arg(deleteDialog.projectName)
-            textFormat: Text.PlainText
-            wrapMode: Text.Wrap
+        contentItem: ScrollView {
+            id: deleteProjectMessageView
+            implicitHeight: deleteProjectMessage.implicitHeight
+            contentWidth: Math.max(0, deleteDialog.width - deleteDialog.leftPadding - deleteDialog.rightPadding)
+            contentHeight: deleteProjectMessage.implicitHeight
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+            clip: true
+
+            Label {
+                id: deleteProjectMessage
+                width: deleteProjectMessageView.contentWidth
+                text: qsTr("Delete “%1” and its generated images?").arg(deleteDialog.projectName)
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+            }
         }
     }
 
@@ -398,9 +410,20 @@ Pane {
         modal: true
         standardButtons: Dialog.Ok | Dialog.Cancel
         onAccepted: pane.generation.openSelectedImage(true)
-        contentItem: Label {
-            text: qsTr("Gloriosus will create a temporary PNG. The image viewer may retain a copy or list the image in its recent files.")
-            wrapMode: Text.Wrap
+        contentItem: ScrollView {
+            id: privateViewerMessageView
+            implicitHeight: privateViewerMessage.implicitHeight
+            contentWidth: Math.max(0, privateViewer.width - privateViewer.leftPadding - privateViewer.rightPadding)
+            contentHeight: privateViewerMessage.implicitHeight
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+            clip: true
+
+            Label {
+                id: privateViewerMessage
+                width: privateViewerMessageView.contentWidth
+                text: qsTr("Gloriosus will create a temporary PNG. The image viewer may retain a copy or list the image in its recent files.")
+                wrapMode: Text.Wrap
+            }
         }
     }
 

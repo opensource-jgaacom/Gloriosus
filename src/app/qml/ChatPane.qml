@@ -995,11 +995,17 @@ Pane {
         standardButtons: Dialog.Yes | Dialog.Cancel
         onAccepted: pane.chat.deleteChat(chatKey)
 
-        contentItem: Item {
+        contentItem: ScrollView {
+            id: deleteDialogMessageView
             implicitHeight: deleteDialogMessage.implicitHeight
+            contentWidth: Math.max(0, deleteDialog.width - deleteDialog.leftPadding - deleteDialog.rightPadding)
+            contentHeight: deleteDialogMessage.implicitHeight
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+            clip: true
+
             Label {
                 id: deleteDialogMessage
-                width: deleteDialog.availableWidth
+                width: deleteDialogMessageView.contentWidth
                 text: pane.chat.workflow ? qsTr("Delete “%1” and its run history?").arg(deleteDialog.chatName)
                     : qsTr("Delete “%1” and its messages?").arg(deleteDialog.chatName)
                 textFormat: Text.PlainText
@@ -1019,11 +1025,17 @@ Pane {
         standardButtons: Dialog.Yes | Dialog.Cancel
         onAccepted: pane.chat.clearWorkflowHistory(workflowId)
 
-        contentItem: Item {
+        contentItem: ScrollView {
+            id: clearHistoryDialogMessageView
             implicitHeight: clearHistoryDialogMessage.implicitHeight
+            contentWidth: Math.max(0, clearHistoryDialog.width - clearHistoryDialog.leftPadding - clearHistoryDialog.rightPadding)
+            contentHeight: clearHistoryDialogMessage.implicitHeight
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+            clip: true
+
             Label {
                 id: clearHistoryDialogMessage
-                width: clearHistoryDialog.availableWidth
+                width: clearHistoryDialogMessageView.contentWidth
                 text: qsTr("Clear previous inputs and responses for this workflow?")
                 wrapMode: Text.Wrap
             }
