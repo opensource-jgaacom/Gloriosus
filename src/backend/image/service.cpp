@@ -19,6 +19,7 @@
 #include <QtConcurrentRun>
 #include <QCoroFuture>
 
+#include <atomic>
 #include <condition_variable>
 #include <limits>
 #include <mutex>
@@ -105,6 +106,7 @@ public:
     virtual ~Provider() = default;
     virtual ModelFitRuntime info() const = 0;
     virtual Result generate(const Request &, const ModelFitPackage &, const ExecutionContext &, const Publish &) = 0;
+    virtual bool modelLoaded() const = 0;
     virtual void unload() = 0;
 };
 
@@ -250,6 +252,7 @@ public:
             }
             device_ = request.device;
             model_ = request.model;
+            loaded_.store(true, std::memory_order_relaxed);
         }
 
         auto options = Options(sd_img_gen_opt_create(), sd_opt_free);
@@ -370,9 +373,15 @@ public:
         return {.image = std::move(image)};
     }
 
+    bool modelLoaded() const override
+    {
+        return loaded_.load(std::memory_order_relaxed);
+    }
+
     void unload() override
     {
         context_.reset();
+        loaded_.store(false, std::memory_order_relaxed);
         paths_.clear();
         modified_.clear();
         sizes_.clear();
@@ -406,6 +415,7 @@ private:
     InstalledPackageId model_;
     QString device_;
     std::unique_ptr<sd_ctx_t, decltype(&sd_ctx_free)> context_{nullptr, sd_ctx_free};
+    std::atomic_bool loaded_ = false;
 };
 #endif
 
@@ -543,6 +553,11 @@ public:
     {
         const std::lock_guard lock(progress_mutex_);
         return progress_;
+    }
+
+    bool modelLoaded() const override
+    {
+        return provider_ && provider_->modelLoaded();
     }
 
     QCoro::Task<void> unload() override

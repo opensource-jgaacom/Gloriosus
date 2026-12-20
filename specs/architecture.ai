@@ -122,7 +122,9 @@ MUST publish ordered components only after all verify and the complete package i
 MUST expose Discover, Installed and Downloads from Models. Subscribe to inventory and job invalidations before reading snapshots. Cancel superseded repository and fit requests. Keep jobs running when the page closes. Keep installed packages and downloads available without a discovery runtime.
 MUST show preliminary fit estimates from repository metadata in Discover. Keep unverified candidates visible and distinguish estimates from detailed runtime results. Read bounded remote GGUF metadata for an explicitly selected variant on Verify fit. Show unsuitable changes discovery visibility within the same scope. Revalidate the pinned manifest and transfer prerequisites before enqueue independently of fit or runtime compatibility.
 MUST preflight actual embedded inference loads with current resource evidence and existing residency, independently of stable Hub estimates. Serialize substantial embedded load allocations. Passive inspection is not process-level containment.
-MUST implement in stages using model-hub-1.ai through model-hub-7.ai. Load only the requested stage.
+MUST implement in stages using model-hub-1.ai through model-hub-8.ai. Load only the requested stage.
+MUST push repository owner and indexed total-parameter bounds to supporting adapters. Use an advisory hardware-derived discovery maximum for the embedded llama scope.
+MUST bound each discovery batch, preserve validated continuations across batches and stop at repeated cursors. Label local release-date ordering as limited to fetched results.
 
 MUST store the optional display name and repository evidence with a confirmed download and carry them into its installed variant. Preserve original identity and stable binding IDs.
 MUST keep local file observations, publisher claims, runtime readiness and user overrides independently identifiable. Inspect local files on workers and cache observations for unchanged variant references. Never access a repository to classify an import.

@@ -35,7 +35,6 @@ const ModelRepositoryId hugging_face_id{QUuid{"0f3f0bee-2bf3-4f33-a93f-34cd913d8
 const QUrl models_url{"https://huggingface.co/api/models"};
 constexpr int page_size = 24;
 constexpr int pages_per_call = 4;
-constexpr int pages_per_query = 12;
 constexpr int cached_cursors = 12;
 constexpr qsizetype max_body = 2 * 1024 * 1024;
 constexpr qsizetype max_prefix = 16 * 1024 * 1024;
@@ -226,6 +225,21 @@ QString remote_sort(Sort sort)
     throw std::invalid_argument{"Unsupported Hugging Face sort order."};
 }
 
+QString parameter_count(quint64 count)
+{
+    constexpr quint64 billion = 1'000'000'000;
+    if (count == 1'000 * billion)
+        return QStringLiteral("1T");
+    auto number = QString::number(count / billion);
+    if (const auto remainder = count % billion) {
+        auto fraction = QString::number(remainder).rightJustified(9, u'0');
+        while (fraction.endsWith(u'0'))
+            fraction.chop(1);
+        number += u'.' + fraction;
+    }
+    return number + u'B';
+}
+
 QUrl search_url(const ModelSearchQuery &query)
 {
     QUrl url = models_url;
@@ -235,6 +249,15 @@ QUrl search_url(const ModelSearchQuery &query)
         // Form-style query parsers decode a literal plus as a space.
         parameters.addQueryItem("search", QString::fromLatin1(QUrl::toPercentEncoding(query.text)));
     }
+    if (!query.publisher.isEmpty())
+        parameters.addQueryItem("author", QString::fromLatin1(QUrl::toPercentEncoding(query.publisher)));
+    QStringList bounds;
+    if (query.minimum_parameters)
+        bounds << QStringLiteral("min:%1").arg(parameter_count(*query.minimum_parameters));
+    if (query.maximum_parameters)
+        bounds << QStringLiteral("max:%1").arg(parameter_count(*query.maximum_parameters));
+    if (!bounds.isEmpty())
+        parameters.addQueryItem("num_parameters", bounds.join(u','));
     if (query.purpose == u"local-llama")
         parameters.addQueryItem("apps", "llama.cpp");
     if (query.purpose == u"image-generation")
@@ -310,12 +333,13 @@ public:
         return {
             hugging_face_id, "Hugging Face",
             {Sort::Relevance, Sort::Released, Sort::Created, Sort::Updated, Sort::Trending, Sort::Downloads, Sort::Likes},
-            {Filter::Name, Filter::Format},
+            {Filter::Name, Filter::Format, Filter::Publisher, Filter::Parameters},
             {Filter::Operation, Filter::Modality, Filter::Feature, Filter::Architecture, Filter::Alignment, Filter::Downloads},
             {"gguf", "safetensors", "onnx", "tflite"},
             {Sort::Released},
             {{Sort::Downloads, QCoreApplication::translate("HuggingFaceRepository", "Downloads in the past 30 days")}},
-            "huggingface.co"
+            "huggingface.co",
+            {"unsloth", "bartowski", "mradermacher", "ggml-org"}
         };
     }
 
@@ -325,9 +349,14 @@ public:
         const auto token = std::exchange(query.cursor, {});
         query.text = query.text.trimmed();
         query.format = query.format.trimmed().toLower();
-        if (query.text.size() > 256 || query.capabilities.size() > 32 ||
+        query.publisher = query.publisher.trimmed();
+        if (query.text.size() > 256 || query.publisher.size() > 256 || query.capabilities.size() > 32 ||
             (!query.format.isEmpty() && !info().formats.contains(query.format)))
             throw std::invalid_argument{"Invalid Hugging Face search parameters."};
+        if ((query.minimum_parameters && !*query.minimum_parameters) ||
+            (query.maximum_parameters && !*query.maximum_parameters) ||
+            (query.minimum_parameters && query.maximum_parameters && *query.minimum_parameters > *query.maximum_parameters))
+            throw std::invalid_argument{"Invalid Hugging Face parameter range."};
 
         const auto initial = search_url(query);
         Cursor state{.query = query, .url = initial};
@@ -339,15 +368,13 @@ public:
         }
         RepositoryModelPage result;
         const bool local_sort = query.sort == Sort::Released;
-        const int request_limit = local_sort ? pages_per_query : pages_per_call;
-        for (int requests = 0; requests < request_limit && !state.url.isEmpty(); ++requests) {
+        for (int requests = 0; requests < pages_per_call && !state.url.isEmpty(); ++requests) {
             check_cancelled(cancellation);
-            if (++state.pages > pages_per_query)
-                break;
-            auto [json, header] = co_await request_json(state.url, cancellation);
+            auto [json, header] = co_await request_json(state.url, cancellation, true);
             const auto rows = json.array();
             if (!json.isArray() || rows.size() > page_size)
                 throw std::runtime_error{"Hugging Face returned an invalid search page."};
+            result.examined += rows.size();
             for (const auto row : rows) {
                 auto model = hf::read_model(row.toObject(), hugging_face_id);
                 if (model.id.repository.isValid() && hf::matches(model, query) && !state.entries.contains(model.id.entry)) {
@@ -358,30 +385,28 @@ public:
             state.url = continuation(initial, header);
             if (!state.url.isEmpty()) {
                 const auto key = state.url.toEncoded();
-                if (state.visited.contains(key))
-                    throw std::runtime_error{"Hugging Face repeated a search continuation."};
+                if (state.visited.contains(key)) {
+                    LFLOG_DEBUG << "Hugging Face repeated a search continuation";
+                    result.repeated_cursor = true;
+                    state.url.clear();
+                    break;
+                }
                 state.visited.insert(key);
             }
             if (!local_sort && result.models.size() >= page_size)
                 break;
         }
         check_cancelled(cancellation);
-        if (query.purpose == u"local-llama")
-            result.coverage = Coverage::RetrievedResults;
-        if (local_sort) {
+        if (local_sort)
             std::ranges::stable_sort(result.models, std::greater{}, &RepositoryModel::released);
+        if (query.purpose == u"local-llama" || local_sort || result.repeated_cursor ||
+            (!state.url.isEmpty() && result.models.size() < page_size))
             result.coverage = Coverage::RetrievedResults;
-        } else if (!state.url.isEmpty()) {
-            if (state.pages >= pages_per_query) {
-                result.coverage = Coverage::RetrievedResults;
-            } else {
-                if (result.models.size() < page_size)
-                    result.coverage = Coverage::RetrievedResults;
-                result.next_cursor = QUuid::createUuid().toString(QUuid::WithoutBraces);
-                cursors_.push_back({result.next_cursor, std::move(state)});
-                if (cursors_.size() > cached_cursors)
-                    cursors_.pop_front();
-            }
+        if (!state.url.isEmpty()) {
+            result.next_cursor = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            cursors_.push_back({result.next_cursor, std::move(state)});
+            if (cursors_.size() > cached_cursors)
+                cursors_.pop_front();
         }
         LFLOG_DEBUG << "Hugging Face search returned " << result.models.size() << " matching entries";
         co_return result;
@@ -474,7 +499,6 @@ private:
     struct Cursor {
         ModelSearchQuery query;
         QUrl url;
-        int pages = 0;
         QSet<QString> entries;
         QSet<QByteArray> visited;
     };
@@ -483,7 +507,8 @@ private:
         Cursor state;
     };
 
-    QCoro::Task<std::pair<QJsonDocument, QByteArray>> request_json(QUrl url, std::stop_token cancellation)
+    QCoro::Task<std::pair<QJsonDocument, QByteArray>> request_json(QUrl url, std::stop_token cancellation,
+        bool listing_search = false)
     {
         check_cancelled(cancellation);
         LFLOG_TRACE << "Requesting Hugging Face JSON metadata, listing=" << (url.path() == models_url.path());
@@ -491,6 +516,8 @@ private:
         check_cancelled(cancellation);
         if (response.status != 200) {
             LFLOG_ERROR << "Hugging Face metadata: expected HTTP 200, observed " << response.status;
+            if (listing_search && (response.status == 400 || response.status == 422))
+                throw std::invalid_argument{"Hugging Face rejected the search parameters."};
             if (response.status == 401 || response.status == 403)
                 throw std::runtime_error{"Hugging Face denied access. Check the repository credential and model access."};
             if (response.status == 404)

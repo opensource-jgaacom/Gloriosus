@@ -67,6 +67,7 @@ public:
     virtual QCoro::Task<std::vector<Model>> models() = 0;
     virtual QCoro::Task<Result> generate(Request request, std::stop_token stop) = 0;
     virtual Progress progress() const = 0;
+    virtual bool modelLoaded() const = 0;
     virtual QCoro::Task<void> unload() = 0;
 };
 

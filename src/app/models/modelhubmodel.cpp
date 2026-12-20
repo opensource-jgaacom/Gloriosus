@@ -28,7 +28,33 @@ using Filter = ModelSearchFilter;
 using State = ModelDownloadStatus::State;
 using Status = StatusMessages::Type;
 
-constexpr int size_check_batch = 4;
+constexpr quint64 gib = 1024ull * 1024 * 1024;
+constexpr quint64 billion = 1'000'000'000;
+struct ParameterBound {
+    QStringView label;
+    quint64 count;
+};
+constexpr ParameterBound parameter_bounds[] = {
+    {u"0.5B", billion / 2}, {u"1B", billion}, {u"2B", 2 * billion}, {u"3B", 3 * billion},
+    {u"4B", 4 * billion}, {u"6B", 6 * billion}, {u"8B", 8 * billion}, {u"12B", 12 * billion},
+    {u"16B", 16 * billion}, {u"24B", 24 * billion}, {u"32B", 32 * billion}, {u"48B", 48 * billion},
+    {u"64B", 64 * billion}, {u"80B", 80 * billion}, {u"120B", 120 * billion}, {u"200B", 200 * billion},
+    {u"400B", 400 * billion}, {u"800B", 800 * billion}, {u"1T", 1'000 * billion}
+};
+
+std::optional<quint64> parameter_bound(const QString &label)
+{
+    const auto it = std::ranges::find(parameter_bounds, QStringView{label}, &ParameterBound::label);
+    return it == std::end(parameter_bounds) ? std::nullopt : std::optional{it->count};
+}
+
+QString parameter_label(std::optional<quint64> count)
+{
+    if (!count)
+        return {};
+    const auto it = std::ranges::find(parameter_bounds, *count, &ParameterBound::count);
+    return it == std::end(parameter_bounds) ? QString{} : it->label.toString();
+}
 
 QString key(const QUuid &id) { return id.toString(QUuid::WithoutBraces); }
 
@@ -651,7 +677,6 @@ void ModelHubModel::setActive(bool active)
         return;
     active_ = active;
     if (!active_) {
-        resetPreviews(false);
         search_stop_.request_stop();
         detail_stop_.request_stop();
         fit_stop_.request_stop();
@@ -661,12 +686,11 @@ void ModelHubModel::setActive(bool active)
             snapshot_timer_.start();
         return;
     }
-    pump();
     invalidateSnapshots(true, true);
     if (!repositories_loaded_)
         track(loadRepositories());
-    else if (tab_ == Discover && results_.empty() && cursor_.isEmpty() && !repository_.isEmpty() && !purpose_.isEmpty())
-        track(fetchSearch(currentRepository()->id, query_, (search_stop_ = std::stop_source{}).get_token()));
+    else if (tab_ == Discover && !purpose_.isEmpty())
+        search(filters_);
     if (!runtimes_loaded_)
         track(loadRuntimes());
     if (!selectedKey().isEmpty()) {
@@ -702,14 +726,19 @@ QCoro::Task<void> ModelHubModel::loadRuntimes()
     try {
         runtimes_ = co_await hub_.fitRuntimes();
         if (!closing_) {
+            const auto previous_default = default_parameter_maximum_;
+            refreshParameterDefault();
             emit runtimesChanged();
             const auto choices = purposes();
-            if (!choices.isEmpty())
+            if (purpose_.isEmpty() && !choices.isEmpty())
                 setPurpose(std::ranges::any_of(choices, [](const auto &choice) {
                     return choice.toMap().value("value").toString() == u"local-llama";
                 }) ? QStringLiteral("local-llama") : choices.front().toMap().value("value").toString());
-            else if (!runtimes_.empty())
+            else if (purpose_.isEmpty() && !runtimes_.empty())
                 setRuntime(runtimes_.front().key);
+            else if (purpose_ == u"local-llama" && previous_default != default_parameter_maximum_ &&
+                filters_.value("maxParameters", "auto").toString() == u"auto")
+                search(filters_);
             emit searchChanged();
         }
     } catch (const std::exception &) {
@@ -835,10 +864,19 @@ QVariantMap ModelHubModel::searchOptions() const
             break;
         }
     }
+    QVariantList bounds{QVariantMap{{"value", QString{}}, {"label", tr("Any")}}};
+    for (const auto &bound : parameter_bounds) {
+        const auto label = bound.label.toString();
+        bounds << QVariantMap{{"value", label}, {"label", label}};
+    }
     return {{"rules", rules}, {"formats", formats}, {"sorts", sorts}, {"operations", operations}, {"modalities", modalities}, {"features", features},
         {"name", supports(Filter::Name)}, {"operation", supports(Filter::Operation)}, {"feature", supports(Filter::Feature)},
         {"modality", supports(Filter::Modality)}, {"moe", supports(Filter::Architecture)},
-        {"alignment", supports(Filter::Alignment)}, {"downloads", supports(Filter::Downloads)}};
+        {"alignment", supports(Filter::Alignment)}, {"downloads", supports(Filter::Downloads)},
+        {"publisher", supports(Filter::Publisher)}, {"publisherSuggestions", repo->publisher_suggestions},
+        {"anyPublisher", tr("Any publisher")},
+        {"parameters", supports(Filter::Parameters)}, {"parameterBounds", bounds},
+        {"automaticParameters", supports(Filter::Parameters) && purpose_ == u"local-llama"}};
 }
 
 QVariantMap ModelHubModel::searchStatus() const
@@ -847,21 +885,22 @@ QVariantMap ModelHubModel::searchStatus() const
     const auto local = [repo](Filter filter) {
         return repo && std::ranges::find(repo->local_filters, filter) != repo->local_filters.end();
     };
-    const bool local_filters = min_size_gib_ || max_size_gib_ || (query_.architecture && local(Filter::Architecture)) ||
+    const bool local_filters = (query_.architecture && local(Filter::Architecture)) ||
         (query_.minimum_downloads && local(Filter::Downloads)) ||
         ((query_.uncensored != ModelFilterMatch::Any || query_.abliterated != ModelFilterMatch::Any) &&
             local(Filter::Alignment)) ||
         (!query_.capabilities.empty() && (local(Filter::Operation) || local(Filter::Modality) || local(Filter::Feature)));
-    const bool checking = !inspecting_.isEmpty();
-    const auto checked = std::ranges::count_if(previews_, [](const auto &preview) {
-        return bool(preview.details);
-    });
-    return {{"busy", search_busy_ || checking}, {"checking", checking},
-        {"checked", int(checked)}, {"more", !cursor_.isEmpty() || hasUncheckedResults()}, {"partial", partial_},
+    const bool automatic = repo && purpose_ == u"local-llama" &&
+        std::ranges::find(repo->remote_filters, Filter::Parameters) != repo->remote_filters.end() &&
+        filters_.value("maxParameters", "auto").toString() == u"auto";
+    return {{"busy", search_busy_}, {"more", !cursor_.isEmpty()}, {"partial", partial_},
         {"localFilters", local_filters}, {"error", search_error_},
-        {"retryInspection", std::ranges::any_of(previews_, [](const auto &preview) {
-            return !preview.details;
-        })},
+        {"publisher", query_.publisher}, {"minimum", parameter_label(query_.minimum_parameters)},
+        {"maximum", parameter_label(query_.maximum_parameters)}, {"automatic", automatic},
+        {"automaticMaximum", parameter_label(automaticParameterMaximum())},
+        {"releaseSort", query_.sort == Sort::Released},
+        {"matching", qulonglong(results_.size())}, {"examined", qlonglong(examined_)},
+        {"filteredBatch", filtered_batch_}, {"repeatedCursor", repeated_cursor_},
         {"hidden", show_unsuitable_ ? 0 : int(unsuitable_entries_.size())}};
 }
 
@@ -877,6 +916,8 @@ QVariantList ModelHubModel::purposes() const
 void ModelHubModel::resetDiscovery()
 {
     filters_ = {};
+    query_repository_ = {};
+    refreshParameterDefault();
     setShowUnsuitable(false);
     const auto hf = std::ranges::find(repositories_, QStringLiteral("huggingface.co"), &ModelRepositoryInfo::web_host);
     if (hf != repositories_.end())
@@ -885,6 +926,7 @@ void ModelHubModel::resetDiscovery()
         setPurpose(QStringLiteral("local-llama"));
     else if (const auto choices = purposes(); !choices.isEmpty())
         setPurpose(choices.front().toMap().value("value").toString());
+    search(filters_);
 }
 
 void ModelHubModel::setPurpose(const QString &value)
@@ -917,27 +959,72 @@ void ModelHubModel::setRepository(const QString &value)
     search(filters_);
 }
 
-static std::optional<double> sizeBound(const QString &text)
+std::optional<quint64> ModelHubModel::discoveryParameterMaximum(std::optional<quint64> ram,
+    std::optional<quint64> discrete_vram)
 {
-    if (text.trimmed().isEmpty())
+    using Threshold = std::pair<quint64, quint64>;
+    constexpr Threshold gpu_thresholds[]{{2, 6}, {4, 12}, {6, 24}, {8, 32}, {12, 48},
+        {16, 64}, {24, 120}, {32, 200}, {48, 200}, {64, 400}};
+    if (discrete_vram && *discrete_vram >= 96 * gib)
         return {};
-    bool ok = false;
-    const auto value = QLocale().toDouble(text.trimmed(), &ok);
-    return ok && std::isfinite(value) ? value : -1.0;
+    quint64 maximum = 0;
+    for (const auto &[capacity, parameters] : gpu_thresholds) {
+        if (discrete_vram && *discrete_vram >= capacity * gib)
+            maximum = parameters * billion;
+    }
+    if (ram && *ram > 0) {
+        // Each quarter GiB allows half a billion parameters. Compare in bytes to round up exactly.
+        const auto bound = std::ranges::find_if(parameter_bounds, [ram](const auto &candidate) {
+            return *ram <= (candidate.count / (billion / 2)) * (gib / 4);
+        });
+        if (bound == std::end(parameter_bounds))
+            return {};
+        maximum = std::max(maximum, bound->count);
+    }
+    return maximum ? std::optional{maximum} : std::nullopt;
 }
 
-QString ModelHubModel::sizeRangeError(const QString &minimum, const QString &maximum) const
+void ModelHubModel::refreshParameterDefault()
 {
-    const auto low = sizeBound(minimum);
-    const auto high = sizeBound(maximum);
-    if ((low && *low < 0) || (high && *high <= 0))
-        return tr("Enter a nonnegative minimum and a positive maximum in GiB.");
+    default_parameter_maximum_.reset();
+    const auto runtime = std::ranges::find(runtimes_, QStringLiteral("local-llama"), &ModelFitRuntime::key);
+    if (runtime == runtimes_.end())
+        return;
+
+    const bool configured = fit_request_.runtime == runtime->key;
+    const auto device_key = configured && !fit_request_.device.isEmpty() ? fit_request_.device : runtime->default_device;
+    const auto device = std::ranges::find(runtime->devices, device_key, &ModelFitRuntime::Device::key);
+    const auto capacity = [&](std::optional<quint64> total, const char *budget_key) {
+        const auto budget = configured ? fit_request_.workload.value(budget_key).toDouble() : 0.0;
+        if (budget <= 0)
+            return total;
+        const auto bytes = quint64(budget * double(gib));
+        return std::optional{total ? std::min(*total, bytes) : bytes};
+    };
+    const auto ram = capacity(runtime->ram_bytes, "ram_budget_gib");
+    const auto vram = device != runtime->devices.end() && !device->cpu && !device->shared_memory
+        ? capacity(device->vram_bytes, "vram_budget_gib") : std::nullopt;
+    default_parameter_maximum_ = discoveryParameterMaximum(ram, vram);
+}
+
+std::optional<quint64> ModelHubModel::automaticParameterMaximum() const
+{
+    return purpose_ == u"local-llama" ? default_parameter_maximum_ : std::nullopt;
+}
+
+QString ModelHubModel::parameterRangeError(const QString &minimum, const QString &maximum) const
+{
+    const auto low = parameter_bound(minimum);
+    const bool automatic = maximum == u"auto";
+    const auto high = automatic ? automaticParameterMaximum() : parameter_bound(maximum);
+    if ((!minimum.isEmpty() && !low) || (!maximum.isEmpty() && !automatic && !high))
+        return tr("Select a supported parameter bound.");
     if (low && high && *low > *high)
-        return tr("Minimum size cannot exceed maximum size.");
+        return tr("Minimum parameters cannot exceed maximum parameters.");
     return {};
 }
 
-bool ModelHubModel::filterPackages(RepositoryModelDetails &details, const RepositoryModelId &model) const
+void ModelHubModel::filterPackages(RepositoryModelDetails &details, const RepositoryModelId &model) const
 {
     std::erase_if(details.packages, [&](const auto &package) {
         const auto *runtime = currentRuntime();
@@ -951,37 +1038,39 @@ bool ModelHubModel::filterPackages(RepositoryModelDetails &details, const Reposi
             package.id.revision.isEmpty() || package.id.variant.isEmpty() || package.layout.files.empty() ||
             (!query_.format.isEmpty() && query_.format != package.layout.format);
     });
-    if (!min_size_gib_ && !max_size_gib_)
-        return false;
-    std::erase_if(details.packages, [&](const auto &package) {
-        const auto size = total(package.layout);
-        if (!size || !*size)
-            return true;
-        const double gib = double(*size) / (1024 * 1024 * 1024);
-        return (min_size_gib_ && gib < *min_size_gib_) || (max_size_gib_ && gib > *max_size_gib_);
-    });
-    return details.packages.empty();
 }
 
 void ModelHubModel::search(const QVariantMap &filters)
 {
     LFLOG_DEBUG << "Model Hub search, filter count=" << filters.size();
     const auto *repo = currentRepository();
+    const auto options = searchOptions();
+    const auto low = filters.value("minParameters").toString();
+    const auto high = filters.value("maxParameters", "auto").toString();
+    const auto range_error = !repo || options.value("parameters").toBool()
+        ? parameterRangeError(low, high) : QString{};
+    if (!range_error.isEmpty() && repo && repo->id == query_repository_ && query_.purpose == purpose_) {
+        setError(range_error);
+        return;
+    }
+    filters_ = filters;
+    filters_.remove("minSize");
+    filters_.remove("maxSize");
     if (!active_ || !repo || purpose_.isEmpty())
         return;
 
-    const auto low = filters.value("minSize").toString();
-    const auto high = filters.value("maxSize").toString();
-    if (const auto error = sizeRangeError(low, high); !error.isEmpty()) {
-        setError(error);
-        return;
-    }
-    min_size_gib_ = sizeBound(low);
-    max_size_gib_ = sizeBound(high);
-    const auto options = searchOptions();
-    filters_ = filters;
     ModelSearchQuery request;
     request.purpose = purpose_;
+    if (options.value("parameters").toBool()) {
+        request.minimum_parameters = parameter_bound(low);
+        request.maximum_parameters = high == u"auto" ? automaticParameterMaximum() : parameter_bound(high);
+    }
+    if (options.value("publisher").toBool()) {
+        request.publisher = filters.value("publisher").toString().trimmed();
+        if (request.publisher.compare(options.value("anyPublisher").toString(), Qt::CaseInsensitive) == 0 ||
+            request.publisher.compare(QStringLiteral("Any publisher"), Qt::CaseInsensitive) == 0)
+            request.publisher.clear();
+    }
     const auto format = filters.value("format").toString();
     if (options.value("formats").toStringList().contains(format))
         request.format = format;
@@ -1053,15 +1142,26 @@ void ModelHubModel::search(const QVariantMap &filters)
     }
 
     const auto repository_id = repo->id;
+    if (repository_id == query_repository_ && query_ == request && (search_busy_ || query_loaded_)) {
+        setError({});
+        emit searchChanged();
+        return;
+    }
     search_stop_.request_stop();
     search_stop_ = std::stop_source{};
     query_ = request;
+    query_repository_ = repository_id;
+    query_loaded_ = false;
     automatic_refills_ = 2;
     setError({});
+    search_error_.clear();
     cursor_.clear();
     partial_ = false;
-    remaining_size_checks_ = size_check_batch;
-    resetPreviews(true);
+    filtered_batch_ = repeated_cursor_ = false;
+    examined_ = 0;
+    seen_cursors_.clear();
+    seen_results_.clear();
+    previews_.clear();
     results_.clear();
     unsuitable_entries_.clear();
     if (tab_ == Discover)
@@ -1069,15 +1169,20 @@ void ModelHubModel::search(const QVariantMap &filters)
     else
         selections_[Discover].clear();
     updateRows();
+    if (!range_error.isEmpty()) {
+        search_busy_ = false;
+        setError(range_error);
+        emit searchChanged();
+        return;
+    }
     track(fetchSearch(repository_id, std::move(request), search_stop_.get_token()));
 }
 
 bool ModelHubModel::canFetchMore(const QModelIndex &parent) const
 {
     return !parent.isValid() && active_ && tab_ == Discover && selectedKey().isEmpty() &&
-        !search_busy_ && running_ == 0 && automatic_refills_ > 0 &&
-        search_error_.isEmpty() && !cursor_.isEmpty() && currentRepository() &&
-        (!(min_size_gib_ || max_size_gib_) || (remaining_size_checks_ > 0 && !hasUncheckedResults()));
+        !rows_.isEmpty() && !filtered_batch_ && !search_busy_ && automatic_refills_ > 0 &&
+        search_error_.isEmpty() && !cursor_.isEmpty() && currentRepository();
 }
 
 void ModelHubModel::fetchMore(const QModelIndex &parent)
@@ -1095,21 +1200,13 @@ void ModelHubModel::retrySearch()
     if (!search_error_.isEmpty()) {
         automatic_refills_ = 2;
         requestPage();
-    } else if (searchStatus().value("retryInspection").toBool()) {
-        search(filters_);
     }
 }
 
 void ModelHubModel::loadMore()
 {
-    if (!active_ || tab_ != Discover || search_busy_ || !inspecting_.isEmpty() || !search_error_.isEmpty())
-        return;
-    automatic_refills_ = 2;
-    remaining_size_checks_ = size_check_batch;
-    if (hasUncheckedResults()) {
-        LFLOG_DEBUG << "Model Hub continuing size checks on retrieved results";
-        pump();
-    } else if (!cursor_.isEmpty()) {
+    if (!cursor_.isEmpty() && search_error_.isEmpty()) {
+        automatic_refills_ = 0;
         requestPage();
     }
 }
@@ -1136,41 +1233,54 @@ QCoro::Task<void> ModelHubModel::fetchSearch(ModelRepositoryId repository, Model
     search_busy_ = true;
     search_error_.clear();
     emit searchChanged();
+    const auto show_failure = [&](QString message) {
+        search_error_ = std::move(message);
+        if (status)
+            status->update(Status::Error, search_error_);
+    };
     try {
         auto page = co_await hub_.search(repository, std::move(query), stop);
         if (stop.stop_requested())
             co_return;
         const auto previous = results_.size();
-        QSet<QString> seen;
-        for (const auto &result : results_)
-            seen.insert(result.id.entry);
         for (auto &result : page.models) {
-            if (result.id.repository == repository && !seen.contains(result.id.entry)) {
-                seen.insert(result.id.entry);
+            if (result.id.repository == repository && !seen_results_.contains(result.id.entry)) {
+                seen_results_.insert(result.id.entry);
                 result.description = plain(result.description);
                 results_.push_back(std::move(result));
             }
         }
+        if (query_.sort == Sort::Released)
+            std::ranges::stable_sort(results_, std::greater{}, &RepositoryModel::released);
+        query_loaded_ = true;
+        examined_ += std::max(page.examined, qsizetype(page.models.size()));
         partial_ |= page.coverage == RepositoryModelPage::Coverage::RetrievedResults;
-        if (!cursor_.isEmpty() && page.next_cursor == cursor_) {
+        repeated_cursor_ = page.repeated_cursor ||
+            (!page.next_cursor.isEmpty() && seen_cursors_.contains(page.next_cursor));
+        if (repeated_cursor_) {
             partial_ = true;
             cursor_.clear();
         } else {
             cursor_ = std::move(page.next_cursor);
+            if (!cursor_.isEmpty())
+                seen_cursors_.insert(cursor_);
         }
+        filtered_batch_ = !cursor_.isEmpty() && results_.size() == previous;
         LFLOG_DEBUG << "Model Hub loaded " << results_.size() - previous << " candidates, "
                     << results_.size() << " total, repository continuation=" << !cursor_.isEmpty()
                     << ", quick fit uses listing metadata";
         if (status)
             status->update(Status::Success, tr("Loaded %n model(s) from %1", "", int(results_.size() - previous)).arg(source));
         updateRows();
-        QTimer::singleShot(0, this, &ModelHubModel::pump);
+    } catch (const std::invalid_argument &) {
+        if (stop.stop_requested())
+            co_return;
+        show_failure(cursor_.isEmpty() ? tr("The repository rejected the search filters.")
+                                      : tr("The repository rejected the search filters or continuation."));
     } catch (const std::exception &) {
         if (stop.stop_requested())
             co_return;
-        search_error_ = cursor_.isEmpty() ? tr("Could not search this repository.")
-                                           : tr("Could not load more models.");
-        status->update(Status::Error, search_error_);
+        show_failure(cursor_.isEmpty() ? tr("Could not search this repository.") : tr("Could not load more models."));
     }
     search_busy_ = false;
     emit searchChanged();
@@ -1181,13 +1291,13 @@ void ModelHubModel::setTab(int value)
     LFLOG_DEBUG << "Model Hub setTab " << value;
     if (value < Discover || value > Downloads || value == tab_)
         return;
-    resetPreviews(false);
     tab_ = Tab(value);
     setError({});
     emit tabChanged();
     emit selectionChanged();
     updateRows();
-    pump();
+    if (active_ && tab_ == Discover && !query_loaded_ && !search_busy_ && search_error_.isEmpty())
+        search(filters_);
     refreshSelection();
 }
 
@@ -1207,7 +1317,6 @@ void ModelHubModel::select(const QString &value)
     setError({});
     emit selectionChanged();
     refreshSelection();
-    QTimer::singleShot(0, this, &ModelHubModel::pump);
 }
 
 void ModelHubModel::refreshSelection()
@@ -1226,12 +1335,9 @@ void ModelHubModel::refreshSelection()
                 details_ = cached->details;
                 fits_ = cached->fits;
                 fit_complete_ = true;
-                if (details_->packages.empty() && (min_size_gib_ || max_size_gib_))
-                    detail_error_ = tr("No variant has a known size in the selected range.");
                 emit detailChanged();
                 return;
             }
-            inspecting_.take(it->id.entry).request_stop();
             detail_stop_ = std::stop_source{};
             track(fetchDetails(it->id, detail_stop_.get_token()));
         }
@@ -1252,16 +1358,14 @@ QCoro::Task<void> ModelHubModel::fetchDetails(RepositoryModelId model, std::stop
             co_return;
         if (details.model.id != model)
             throw std::runtime_error{"Unexpected model detail identity"};
-        const bool outsideSize = filterPackages(details, model);
+        filterPackages(details, model);
         details_ = std::move(details);
         const bool restricted = details_->model.access == RepositoryModel::Access::Gated ||
                                 details_->model.access == RepositoryModel::Access::Private;
         const auto reason = !details_->packages.empty() ? QString{} :
             restricted ? tr("Restricted access") : tr("No installable variants");
         previews_.insert(model.entry, Preview{details_, {}, reason});
-        if (outsideSize)
-            detail_error_ = tr("No variant has a known size in the selected range.");
-        else if (details_->packages.empty() && !restricted)
+        if (details_->packages.empty() && !restricted)
             unsuitable_entries_.insert(model.entry);
         LFLOG_DEBUG << "Model Hub loaded manifest for " << qHash(model.entry)
                     << ", variants=" << details_->packages.size() << ", awaiting explicit fit check";
@@ -1290,11 +1394,6 @@ void ModelHubModel::updateRows()
     if (tab_ == Discover) {
         for (size_t position = 0; position < results_.size(); ++position) {
             const auto &row = results_[position];
-            if (min_size_gib_ || max_size_gib_) {
-                const auto preview = previews_.constFind(row.id.entry);
-                if (preview == previews_.cend() || !preview->details || preview->details->packages.empty())
-                    continue;
-            }
             if (!show_unsuitable_ && unsuitable_entries_.contains(row.id.entry))
                 continue;
             next.append(QVariantMap{{"key", row.id.entry}, {"label", row.name.isEmpty() ? row.id.entry : row.name},
@@ -1334,7 +1433,7 @@ void ModelHubModel::updateRows()
                 {"summary", summary}, {"subtitle", tr("%1 · %2").arg(row.package.variant, size_text(row.bytes_total))}});
         }
     }
-    // Results only append or change visibility. Keep surviving delegates and their scroll anchor.
+    // Keep surviving delegates and their scroll anchor as fetched rows are inserted.
     int i = 0;
     while (i < next.size()) {
         if (i < rows_.size() && rows_[i].value("key") == next[i].value("key")) {
@@ -1363,8 +1462,7 @@ void ModelHubModel::updateRows()
     }
     if (tab_ == Discover && !rows_.isEmpty())
         emit dataChanged(index(0), index(int(rows_.size()) - 1), {CardRole});
-    // A fully filtered page creates no new delegate to trigger Qt's fetchMore.
-    // Recheck after the current insertion and search have finished.
+    // Check whether the end of the populated list is visible after insertion.
     if (tab_ == Discover && !cursor_.isEmpty())
         QTimer::singleShot(0, this, &ModelHubModel::refillIfNeeded);
 }
@@ -1428,7 +1526,6 @@ QCoro::Task<void> ModelHubModel::refreshSnapshots()
                 if (name_settings_)
                     updateDisplayNames();
                 for (const auto &entry : changed) {
-                    inspecting_.take(entry).request_stop();
                     auto preview = previews_.find(entry);
                     if (preview != previews_.end() && preview->details && !preview->details->packages.empty()) {
                         preview->fits.clear();
@@ -1438,7 +1535,6 @@ QCoro::Task<void> ModelHubModel::refreshSnapshots()
                 if (!changed.isEmpty()) {
                     if (active_ && tab_ == Discover && details_ && changed.contains(selectedKey()))
                         startFit();
-                    QTimer::singleShot(0, this, &ModelHubModel::pump);
                     emit searchChanged();
                 }
                 installed_loading_ = false;
@@ -1611,7 +1707,7 @@ void ModelHubModel::invalidateFit()
         if (!it->details)
             continue;
         it->fits.clear();
-        if (it->details->packages.empty() && !min_size_gib_ && !max_size_gib_) {
+        if (it->details->packages.empty()) {
             const auto access = it->details->model.access;
             if (access != RepositoryModel::Access::Private && access != RepositoryModel::Access::Gated)
                 unsuitable_entries_.insert(it.key());
@@ -1891,20 +1987,11 @@ void ModelHubModel::copyModelCard(const QString &entry, const QString &variant)
     QGuiApplication::clipboard()->setText(markdown);
 }
 
-void ModelHubModel::resetPreviews(bool clear)
-{
-    for (auto &source : inspecting_)
-        source.request_stop();
-    inspecting_.clear();
-    if (clear)
-        previews_.clear();
-}
-
 void ModelHubModel::preview(const QString &entry, bool wanted)
 {
     if (wanted) {
         wanted_.insert(entry);
-        QTimer::singleShot(0, this, &ModelHubModel::pump);
+        QTimer::singleShot(0, this, &ModelHubModel::refillIfNeeded);
     } else {
         wanted_.remove(entry);
     }
@@ -1912,71 +1999,8 @@ void ModelHubModel::preview(const QString &entry, bool wanted)
 
 void ModelHubModel::refillIfNeeded()
 {
-    if (canFetchMore() && !running_ && (rows_.isEmpty() || wanted_.contains(rows_.back().value("key").toString())))
+    if (canFetchMore() && wanted_.contains(rows_.back().value("key").toString()))
         fetchMore();
-}
-
-bool ModelHubModel::needsInspection(const QString &entry) const
-{
-    return (min_size_gib_ || max_size_gib_) && entry != selectedKey() &&
-        !inspecting_.contains(entry) && !previews_.contains(entry);
-}
-
-bool ModelHubModel::hasUncheckedResults() const
-{
-    return std::ranges::any_of(results_, [this](const auto &row) {
-        return needsInspection(row.id.entry);
-    });
-}
-
-void ModelHubModel::pump()
-{
-    if (!active_ || tab_ != Discover || !currentRepository())
-        return;
-    // Only the explicit size filter needs background manifests. It never reads GGUF ranges.
-    for (const auto &row : results_) {
-        if (running_ >= 2 || remaining_size_checks_ == 0)
-            break;
-        if (!needsInspection(row.id.entry))
-            continue;
-        --remaining_size_checks_;
-        const auto stop = inspecting_[row.id.entry].get_token();
-        ++running_;
-        emit searchChanged();
-        track(inspectSize(row.id, stop));
-    }
-    refillIfNeeded();
-}
-
-QCoro::Task<void> ModelHubModel::inspectSize(RepositoryModelId id, std::stop_token stop)
-{
-    LFLOG_TRACE << "Model Hub checking manifest sizes for " << qHash(id.entry);
-    Preview result;
-    try {
-        auto details = co_await hub_.details(id, stop);
-        if (!stop.stop_requested()) {
-            if (details.model.id != id)
-                throw std::runtime_error{"Unexpected manifest identity"};
-            filterPackages(details, id);
-            result.details = std::move(details);
-        }
-    } catch (const std::exception &) {
-        if (!stop.stop_requested()) {
-            LFLOG_DEBUG << "Model Hub could not retrieve sizes for " << qHash(id.entry);
-            result.error = tr("Could not retrieve variant sizes.");
-        }
-    }
-    --running_;
-    if (!stop.stop_requested()) {
-        inspecting_.remove(id.entry);
-        previews_.insert(id.entry, std::move(result));
-    }
-    QTimer::singleShot(0, this, [this, stop] {
-        if (!stop.stop_requested())
-            updateRows();
-        pump();
-        emit searchChanged();
-    });
 }
 
 QVariantMap ModelHubModel::packageAction(const ModelPackage &package) const
@@ -2451,7 +2475,6 @@ QCoro::Task<void> ModelHubModel::resolveDownload(RepositoryModelId model, QStrin
             if (details.model.id != model)
                 throw std::runtime_error{"Unexpected package manifest identity"};
             filterPackages(details, model);
-            inspecting_.take(model.entry).request_stop();
             if (selectedKey() == model.entry) {
                 detail_stop_.request_stop();
                 detail_busy_ = false;
@@ -2511,7 +2534,6 @@ void ModelHubModel::setShowUnsuitable(bool show)
         return;
     show_unsuitable_ = show;
     updateRows();
-    QTimer::singleShot(0, this, &ModelHubModel::pump);
     emit visibilityChanged();
     emit searchChanged();
     emit detailChanged();

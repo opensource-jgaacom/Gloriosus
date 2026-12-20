@@ -5,7 +5,7 @@
 #include <QCoroTimer>
 #include <QColor>
 #include <QGuiApplication>
-#include <QLocale>
+#include <QKeyEvent>
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QQmlExtensionPlugin>
@@ -14,6 +14,7 @@
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QTemporaryDir>
+#include <QTimeZone>
 #include <QUrl>
 
 #include <iostream>
@@ -59,10 +60,11 @@ public:
     QCoro::Task<std::vector<ModelRepositoryInfo>> repositories() override
     {
         co_return std::vector<ModelRepositoryInfo>{{repo, "Fixture",
-            {ModelSearchSort::Created, ModelSearchSort::Downloads}, {ModelSearchFilter::Name, ModelSearchFilter::Format},
+            {ModelSearchSort::Created, ModelSearchSort::Downloads, ModelSearchSort::Released},
+            {ModelSearchFilter::Name, ModelSearchFilter::Format, ModelSearchFilter::Publisher, ModelSearchFilter::Parameters},
             {ModelSearchFilter::Architecture, ModelSearchFilter::Alignment, ModelSearchFilter::Downloads,
-             ModelSearchFilter::Operation, ModelSearchFilter::Modality}, {"gguf"}, {},
-            {{ModelSearchSort::Downloads, "Weekly downloads"}}, "huggingface.co"}};
+             ModelSearchFilter::Operation, ModelSearchFilter::Modality}, {"gguf"}, {ModelSearchSort::Released},
+            {{ModelSearchSort::Downloads, "Weekly downloads"}}, "huggingface.co", {"unsloth"}}};
     }
 
     QCoro::Task<RepositoryModelPage> search(ModelRepositoryId repository, ModelSearchQuery query,
@@ -84,12 +86,17 @@ public:
             if (query.cursor == u"next" && ++page_attempts == 1)
                 throw std::runtime_error{"Offline"};
             if (query.cursor == u"next")
-                co_return RepositoryModelPage{{}, "last"};
+                co_return RepositoryModelPage{{}, "last", RepositoryModelPage::Coverage::RetrievedResults, 7};
             co_return RepositoryModelPage{{model("one"), model("two")}};
         }
-        if (query.text == u"size-batches") {
-            co_return RepositoryModelPage{{model("large-a"), model("large-b"), model("large-c"),
-                model("large-d"), model("large-e"), model("large-f"), model("one")}};
+        if (query.sort == ModelSearchSort::Released) {
+            auto old = model("one");
+            old.released = QDateTime(QDate(2023, 5, 1), QTime(0, 0), QTimeZone::UTC);
+            if (query.cursor.isEmpty())
+                co_return RepositoryModelPage{{old}, "later"};
+            auto recent = model("two");
+            recent.released = old.released->addYears(1);
+            co_return RepositoryModelPage{{old, recent}};
         }
         RepositoryModelPage result{{model("one"), model("two")}, {}, RepositoryModelPage::Coverage::RetrievedResults};
         co_return result;
@@ -149,13 +156,24 @@ public:
 
     QCoro::Task<std::vector<ModelFitRuntime>> fitRuntimes() override
     {
+        if (delayed_hardware) {
+            QTimer timer;
+            timer.setSingleShot(true);
+            timer.start(40);
+            co_await qCoro(timer).waitForTimeout();
+        }
         std::vector<ModelFitRuntime> runtimes;
         if (runtime) {
-            runtimes.push_back({"fixture", "Fixture fit", {{"gpu", "Fixture GPU", false}},
+            runtimes.push_back({embedded ? QStringLiteral("local-llama") : QStringLiteral("fixture"),
+                "Fixture fit", {{"gpu", "Fixture GPU", shared_memory, 8ull * 1024 * 1024 * 1024}},
                 {{"context", "Total context", {}, {{"type", "integer"}, {"minimum", 1}, {"maximum", 65536}},
                   {}, {}, Support::Supported}}});
-            runtimes.back().discovery_purposes = {{"fixture-purpose", "Local generation", {QStringLiteral("gguf")}}};
-            runtimes.back().ram_bytes = 92ULL * 1024 * 1024 * 1024;
+            runtimes.back().discovery_purposes = {
+                {embedded ? QStringLiteral("local-llama") : QStringLiteral("fixture-purpose"),
+                    "Local generation", {QStringLiteral("gguf")}},
+                {"image-generation", "Generate images", {QStringLiteral("gguf")}}};
+            runtimes.back().default_device = "gpu";
+            runtimes.back().ram_bytes = (embedded ? 6ull : 92ull) * 1024 * 1024 * 1024;
             runtimes.back().default_ram_budget_bytes = 90ULL * 1024 * 1024 * 1024;
         }
         co_return runtimes;
@@ -204,6 +222,7 @@ public:
     const InstalledPackageId installed{QUuid::createUuid()};
     IEventSource &events;
     bool runtime;
+    bool embedded = false, delayed_hardware = false, shared_memory = false;
     bool slow_details = true, search_cancelled = false, details_cancelled = false;
     int fit_requests = 0;
     int detail_requests = 0;
@@ -213,6 +232,52 @@ public:
         InstalledModelPackage::Origin::ExternalFile, {}, layout(30), true}};
     std::vector<ModelDownloadStatus> jobs;
 };
+
+QCoro::Task<void> parameter_defaults()
+{
+    constexpr quint64 gib = 1024ull * 1024 * 1024;
+    constexpr quint64 billion = 1'000'000'000;
+    using Capacity = std::pair<quint64, quint64>;
+    constexpr Capacity thresholds[]{{2, 6}, {4, 12}, {6, 24}, {8, 32}, {12, 48},
+        {16, 64}, {24, 120}, {32, 200}, {48, 200}, {64, 400}};
+    for (const auto &[vram, bound] : thresholds)
+        expect(ModelHubModel::discoveryParameterMaximum({}, vram * gib) == bound * billion,
+            "Discrete GPU threshold selected the wrong ceiling");
+    expect(ModelHubModel::discoveryParameterMaximum(3 * gib + 1, {}) == 8 * billion &&
+        ModelHubModel::discoveryParameterMaximum(35 * gib, 8 * gib) == 80 * billion &&
+        ModelHubModel::discoveryParameterMaximum(500 * gib, {}) == 1'000 * billion &&
+        !ModelHubModel::discoveryParameterMaximum(500 * gib + 1, {}) &&
+        !ModelHubModel::discoveryParameterMaximum(32 * gib, 96 * gib) &&
+        !ModelHubModel::discoveryParameterMaximum({}, {}),
+        "CPU rounding, hybrid capacity, finite 1T or an unknown capacity selected the wrong ceiling");
+
+    IEventSource events;
+    Fixture service{events};
+    service.embedded = service.delayed_hardware = service.shared_memory = true;
+    ModelHubModel model{service, events};
+    model.setActive(true);
+    model.search({{"maxParameters", QString{}}, {"publisher", "  ggml-org  "}, {"maxSize", "0.001"}});
+    co_await until([&] { return model.rowCount() == 2; }, "Delayed embedded hardware did not initialize discovery");
+    expect(!service.last_query.maximum_parameters && !service.last_query.minimum_parameters &&
+        service.last_query.publisher == "ggml-org" && service.detail_requests == 0 &&
+        !model.searchStatus().value("automatic").toBool(),
+        "Late hardware or a stale byte limit overrode the explicit selection");
+    model.resetDiscovery();
+    expect(service.last_query.maximum_parameters == 12 * billion && service.last_query.publisher.isEmpty() &&
+        model.searchStatus().value("automatic").toBool(),
+        "Reset did not use RAM alone for unified memory or clear the publisher");
+    model.setPurpose("image-generation");
+    expect(!service.last_query.maximum_parameters && service.last_query.capabilities.empty(),
+        "Embedded llama defaults leaked into image discovery");
+    model.setPurpose("local-llama");
+    model.search({{"minParameters", "1T"}, {"maxParameters", QString{}}, {"publisher", "Any publisher"}});
+    expect(service.last_query.minimum_parameters == 1'000 * billion && !service.last_query.maximum_parameters &&
+        service.last_query.publisher.isEmpty(), "A minimum of 1T with Any maximum did not stay open-ended");
+    model.search({{"minParameters", QString{}}, {"maxParameters", QString{}}, {"publisher", QString{}}});
+    expect(!service.last_query.minimum_parameters && !service.last_query.maximum_parameters &&
+        service.last_query.publisher.isEmpty(), "Clearing all constraints restored a default");
+    co_await model.shutdown();
+}
 
 QCoro::Task<void> desktop()
 {
@@ -264,7 +329,22 @@ QCoro::Task<void> desktop()
 
     expect(service.last_query.purpose == "fixture-purpose" && service.last_query.format.isEmpty(),
         "Initial search did not use the integration scope.");
-    expect(service.last_query.capabilities.empty(), "Initial search imposed a hidden capability filter");
+    expect(service.last_query.capabilities.empty() && !service.last_query.maximum_parameters,
+        "Initial search for a different runtime imposed an implicit filter");
+    auto *filters = item->findChild<QObject *>("modelHubFilters");
+    auto *publisher = item->findChild<QQuickItem *>("modelHubPublisher");
+    expect(filters && publisher && QMetaObject::invokeMethod(filters, "open"), "Could not open Discovery filters");
+    auto *publisher_input = qvariant_cast<QQuickItem *>(publisher->property("contentItem"));
+    expect(publisher_input, "Publisher has no editable field");
+    publisher_input->forceActiveFocus();
+    expect(QMetaObject::invokeMethod(publisher, "selectAll"), "Could not select the current publisher");
+    QKeyEvent typed_publisher(QEvent::KeyPress, Qt::Key_unknown, Qt::NoModifier, QStringLiteral("  custom-Owner  "));
+    QCoreApplication::sendEvent(publisher_input, &typed_publisher);
+    expect(QMetaObject::invokeMethod(filters, "applied") && service.last_query.publisher == "custom-Owner",
+        "Apply lost an arbitrary typed publisher");
+    expect(QMetaObject::invokeMethod(filters, "open") && publisher->property("editText").toString() == "custom-Owner",
+        "Reopening Discovery filters lost the typed publisher");
+    expect(QMetaObject::invokeMethod(filters, "close"), "Could not close Discovery filters");
     model.select("one");
     model.openBrowser("two");
     expect(launches.isEmpty(), "Selection or a missing page launched the browser");
@@ -277,7 +357,7 @@ QCoro::Task<void> desktop()
         service.last_query.purpose == "fixture-purpose",
         "Clearing the filters restored a default rule");
     const auto sorts = model.searchOptions().value("sorts").toList();
-    expect(sorts.size() == 2 && sorts.back().toMap().value("label") == "Weekly downloads",
+    expect(sorts.size() == 3 && sorts.at(1).toMap().value("label") == "Weekly downloads",
         "Unsupported sort leaked into the UI or the sort lost its provider meaning");
     model.search({{"text", "slow"}});
     model.search({{"sort", int(ModelSearchSort::Likes)}, {"downloads", "100"}, {"architecture", 1},
@@ -357,8 +437,8 @@ QCoro::Task<void> desktop()
     after_restart.setActive(true);
     expect(after_restart.rowCount() == 0 && after_restart.runtimes().isEmpty() &&
         after_restart.purpose().isEmpty(), "Discover must explain an empty integration scope.");
-    expect(!after_restart.sizeRangeError("2", "1").isEmpty() && after_restart.sizeRangeError("", "1").isEmpty(),
-        "Size filter accepted reversed bounds or rejected an optional limit.");
+    expect(!after_restart.parameterRangeError("2B", "1B").isEmpty() && after_restart.parameterRangeError("", "1B").isEmpty(),
+        "Parameter range accepted reversed bounds or rejected an optional limit.");
 
     Fixture paged_service{events};
     ModelHubModel paged{paged_service, events};
@@ -373,27 +453,26 @@ QCoro::Task<void> desktop()
     expect(!paged.canFetchMore() && paged.rowCount() == 1 && paged_service.page_attempts == 1,
         "An offline continuation should keep existing results and wait for Retry");
     paged.retrySearch();
-    co_await until([&] { return paged.rowCount() == 2; }, "An empty page stopped automatic pagination");
+    expect(paged.rowCount() == 1 && paged.searchStatus().value("more").toBool() &&
+        paged.searchStatus().value("filteredBatch").toBool() && paged.searchStatus().value("examined").toInt() == 8,
+        "An empty batch lost its continuation or examined count");
+    paged.loadMore();
+    co_await until([&] { return paged.rowCount() == 2; }, "Load more did not continue after an empty batch");
     expect(!paged.canFetchMore() && paged_service.last_query.cursor == "last" && paged_service.page_attempts == 2,
         "Retry lost the continuation or pagination did not stop at the last page");
     co_await paged.shutdown();
 
-    Fixture batch_service{events};
-    ModelHubModel batch{batch_service, events};
-    batch.setActive(true);
-    batch.search({{"text", "size-batches"}, {"maxSize", QLocale().toString(3e-8, 'f', 8)}});
-    co_await until([&] {
-        const auto status = batch.searchStatus();
-        return !status.value("busy").toBool() && status.value("checked").toInt() == 4;
-    }, "The size filter did not stop after its first batch");
-    expect(batch.rowCount() == 0 && batch.searchStatus().value("more").toBool(),
-        "Unchecked candidates should be available even without a repository continuation");
-    batch.loadMore();
-    co_await until([&] { return batch.rowCount() == 1 && !batch.searchStatus().value("busy").toBool(); },
-        "Load more did not find the suitable candidate in the retrieved results");
-    expect(!batch.searchStatus().value("more").toBool() && batch_service.fit_requests == 0,
-        "Size filtering should use only manifests and stop once results are exhausted");
-    co_await batch.shutdown();
+    Fixture release_service{events};
+    ModelHubModel release{release_service, events};
+    release.setActive(true);
+    release.search({{"sort", int(ModelSearchSort::Released)}});
+    release.select("one");
+    release.loadMore();
+    expect(release.rowCount() == 2 && release.selectedKey() == "one" &&
+        release.data(release.index(0), release.roleNames().key("rowKey")).toString() == "two" &&
+        release.searchStatus().value("releaseSort").toBool(),
+        "Incremental release ordering lost selection or failed to merge newer models");
+    co_await release.shutdown();
 
     after_restart.setTab(ModelHubModel::Installed);
     co_await until([&] { return after_restart.rowCount() == 1; }, "No installed inventory without a fit runtime");
@@ -440,6 +519,7 @@ int main(int argc, char **argv)
     QQuickStyle::setStyle("Fusion");
     QGuiApplication app(argc, argv);
     try {
+        QCoro::waitFor(parameter_defaults());
         QCoro::waitFor(desktop());
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

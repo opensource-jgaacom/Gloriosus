@@ -141,6 +141,13 @@ ApplicationWindow {
     }
 
     Settings {
+        id: imageLayout
+        location: window.preferencesUrl
+        category: "image"
+        property real sidebarWidth: 250
+    }
+
+    Settings {
         id: mcpLayout
         location: window.preferencesUrl
         category: "mcp"
@@ -520,6 +527,8 @@ ApplicationWindow {
                 objectName: "pane-image"
                 generation: window.imageGenerationModel
                 uiScale: window.uiScale
+                sidebarWidth: imageLayout.sidebarWidth
+                onSidebarWidthAdjusted: width => imageLayout.sidebarWidth = width
                 enterToRun: general.enterToSend
                 onOpenModelsRequested: window.navigate("settings", () => {
                     window.modelHubModel.setPurpose("image-generation")

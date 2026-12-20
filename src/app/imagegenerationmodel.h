@@ -49,6 +49,7 @@ class ImageGenerationModel final : public QObject {
     Q_PROPERTY(bool stopping READ stopping NOTIFY changed FINAL)
     Q_PROPERTY(bool exporting READ exporting NOTIFY changed FINAL)
     Q_PROPERTY(bool unloading READ unloading NOTIFY changed FINAL)
+    Q_PROPERTY(bool modelLoaded READ modelLoaded NOTIFY changed FINAL)
     Q_PROPERTY(bool complete READ complete NOTIFY changed FINAL)
     Q_PROPERTY(QSize sourceSize READ sourceSize NOTIFY changed FINAL)
     Q_PROPERTY(QUrl imageUrl READ imageUrl NOTIFY changed FINAL)
@@ -78,6 +79,7 @@ public:
     bool projectBusy() const { return project_io_ || running_ || exporting_ || unloading_; }
     Q_INVOKABLE void createProject(bool saved);
     Q_INVOKABLE void selectProject(const QString &id);
+    Q_INVOKABLE void copyProject(const QString &id) const;
     Q_INVOKABLE void deleteProject(const QString &id);
     Q_INVOKABLE void saveCurrentProject();
     Q_INVOKABLE void renameProject(const QString &name);
@@ -104,6 +106,7 @@ public:
     bool stopping() const { return running_ && stop_.stop_requested(); }
     bool exporting() const { return exporting_; }
     bool unloading() const { return unloading_; }
+    bool modelLoaded() const { return service_.modelLoaded(); }
     bool complete() const { return !source_.isNull(); }
     QSize sourceSize() const { return source_.size(); }
     QUrl imageUrl() const { return image_url_; }

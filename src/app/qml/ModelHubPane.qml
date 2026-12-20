@@ -83,13 +83,24 @@ Pane {
         }
         if (extras.format && (hub.searchOptions.formats ?? []).includes(extras.format))
             list.push({ key: "format", label: extras.format.toUpperCase(), state: 1 })
-        if (extras.minSize)
-            list.push({ key: "minSize", label: qsTr("Size ≥ %1 GiB").arg(extras.minSize), state: 1 })
-        if (extras.maxSize)
-            list.push({ key: "maxSize", label: qsTr("Size ≤ %1 GiB").arg(extras.maxSize), state: 1 })
+        if (hub.searchStatus.publisher)
+            list.push({ key: "publisher", label: hub.searchStatus.publisher, state: 1 })
+        if (hub.searchStatus.minimum)
+            list.push({ key: "minParameters", label: hub.searchStatus.minimum, state: 1 })
+        if (hub.searchStatus.maximum)
+            list.push({ key: "maxParameters", label: hub.searchStatus.maximum, state: 1 })
         if (extras.downloads)
             list.push({ key: "downloads", label: qsTr("Downloads ≥ %1").arg(extras.downloads), state: 1 })
         return list
+    }
+
+    readonly property string rangeSummary: {
+        const status = hub.searchStatus
+        if (!status.minimum && !status.maximum && !status.automatic)
+            return ""
+        const maximum = status.maximum || qsTr("Any")
+        return qsTr("Parameters · Min %1 · Max %2").arg(status.minimum || qsTr("Any"))
+            .arg(status.automatic ? qsTr("%1 (automatic)").arg(maximum) : maximum)
     }
 
     function focusSearch() {
@@ -599,8 +610,26 @@ Pane {
             }
         }
 
+        HubText {
+            visible: pane.discover && text.length > 0
+            text: [pane.hub.searchStatus.publisher
+                   ? qsTr("Publisher · %1").arg(pane.hub.searchStatus.publisher) : "",
+                   pane.rangeSummary, pane.hub.showUnsuitable ? qsTr("Show unsuitable") : ""]
+                   .filter(Boolean).join("  •  ")
+        }
         RowLayout {
-            visible: pane.discover && (!!pane.hub.searchStatus.error || !!pane.hub.searchStatus.retryInspection)
+            visible: pane.discover && (!!pane.hub.searchStatus.minimum || !!pane.hub.searchStatus.maximum)
+            HubText { text: qsTr("A parameter range may exclude repositories without indexed counts.") }
+            Button {
+                text: qsTr("Clear range")
+                onClicked: {
+                    pane.extras = Object.assign({}, pane.extras, { minParameters: "", maxParameters: "" })
+                    pane.submitSearch()
+                }
+            }
+        }
+        RowLayout {
+            visible: pane.discover && !!pane.hub.searchStatus.error
             HubText { text: pane.hub.searchStatus.error ?? "" }
             Button { text: qsTr("Retry"); onClicked: pane.hub.retrySearch() }
         }
@@ -672,23 +701,31 @@ Pane {
                     visible: results.count === 0 && (pane.hub.tab === ModelHubModel.Discover
                         ? pane.hub.searchStatus.busy ?? false : pane.detail.loading ?? false)
                     running: visible
-                    Accessible.name: pane.discover && pane.hub.searchStatus.checking
-                        ? qsTr("Checking variant sizes") : qsTr("Loading models")
+                    Accessible.name: qsTr("Loading models")
                 }
 
                 HubText {
-                    horizontalAlignment: Text.AlignHCenter
-                    visible: pane.discover && results.count === 0 && !!pane.hub.searchStatus.checking
-                    text: qsTr("Checking variant sizes… %n checked", "", pane.hub.searchStatus.checked ?? 0)
+                    visible: pane.discover && pane.hub.purpose.length > 0 && pane.hub.repository.length > 0
+                    text: qsTr("%1 matching · %2 repositories examined")
+                        .arg(Number(pane.hub.searchStatus.matching ?? 0).toLocaleString(Qt.locale(), "f", 0))
+                        .arg(Number(pane.hub.searchStatus.examined ?? 0).toLocaleString(Qt.locale(), "f", 0))
+                        + (pane.hub.searchStatus.releaseSort ? qsTr(" · Release date order covers fetched results") : "")
                 }
 
                 HubText {
-                    visible: results.count === 0 && !pane.hub.searchStatus.error && !(pane.hub.searchStatus.busy ?? false) && !(pane.detail.loading ?? false)
+                    visible: pane.discover && !!pane.hub.searchStatus.repeatedCursor
+                    text: qsTr("The repository repeated a continuation. Paging stopped.")
+                }
+                HubText {
+                    visible: results.count === 0 && !pane.hub.searchStatus.error
+                        && !pane.hub.searchStatus.repeatedCursor && !(pane.hub.searchStatus.busy ?? false)
+                        && !(pane.detail.loading ?? false)
                     text: pane.hub.tab === ModelHubModel.Installed ? qsTr("No installed packages.")
                         : pane.hub.tab === ModelHubModel.Downloads ? qsTr("No download jobs.")
                         : !pane.hub.purpose.length ? qsTr("This build has no runtime integration for model discovery.")
                         : (pane.hub.searchStatus.hidden ?? 0) > 0
                             ? qsTr("Turn on Show unsuitable to see the excluded models.")
+                        : pane.hub.searchStatus.more ? qsTr("No matches in this batch. More results are available.")
                         : pane.hub.repository.length ? qsTr("No matching models.") : qsTr("No model repository available.")
                 }
 
@@ -707,8 +744,14 @@ Pane {
                         HubText {
                             visible: pane.discover && results.count > 0 && !!pane.hub.searchStatus.busy
                             horizontalAlignment: Text.AlignHCenter
-                            text: pane.hub.searchStatus.checking ? qsTr("Checking variant sizes…")
-                                : qsTr("Loading more models…")
+                            text: qsTr("Loading more models…")
+                        }
+                        HubText {
+                            visible: pane.discover && results.count > 0 && !pane.hub.searchStatus.busy
+                                && !pane.hub.searchStatus.error && !pane.hub.searchStatus.repeatedCursor
+                            horizontalAlignment: Text.AlignHCenter
+                            text: !pane.hub.searchStatus.more ? qsTr("End of results")
+                                : pane.hub.searchStatus.filteredBatch ? qsTr("No new matches in this batch.") : ""
                         }
                         Button {
                             Layout.alignment: Qt.AlignHCenter
@@ -1692,6 +1735,8 @@ Pane {
         title: qsTr("Discovery filters")
         modal: true
         standardButtons: Dialog.Apply | Dialog.Cancel
+        property string maximumChoice: "auto"
+        readonly property string anyPublisher: pane.hub.searchOptions.anyPublisher ?? qsTr("Any publisher")
         onAboutToShow: {
             pane.draft = Object.assign({}, pane.applied)
             architecture.currentIndex = pane.extras.architecture || 0
@@ -1699,18 +1744,25 @@ Pane {
             abliterated.currentIndex = pane.extras.abliterated || 0
             format.currentIndex = Math.max(0, format.model.indexOf(pane.extras.format))
             minimum.text = pane.extras.downloads || ""
-            minSize.text = pane.extras.minSize || ""
-            maxSize.text = pane.extras.maxSize || ""
+            publisher.typed = pane.extras.publisher || ""
+            publisher.currentIndex = publisher.find(publisher.typed || anyPublisher, Qt.MatchExactly)
+            publisher.editText = publisher.typed
+            minParameters.currentIndex = Math.max(0, minParameters.indexOfValue(pane.extras.minParameters ?? ""))
+            maximumChoice = pane.extras.maxParameters ?? "auto"
         }
-        onApplied: {
-            if (sizeError.text) {
-                minSize.forceActiveFocus()
+        onApplied: applyFilters()
+        function applyFilters() {
+            if (rangeError.text) {
+                minParameters.forceActiveFocus()
                 return
             }
+            const entered = publisher.typed.trim()
             pane.applied = pane.draft
             pane.extras = { architecture: architecture.currentIndex, uncensored: uncensored.currentIndex,
                             abliterated: abliterated.currentIndex, downloads: minimum.text,
-                            minSize: minSize.text.trim(), maxSize: maxSize.text.trim(),
+                            publisher: [anyPublisher.toLowerCase(), "any publisher"].includes(entered.toLowerCase())
+                                ? "" : entered,
+                            minParameters: minParameters.currentValue ?? "", maxParameters: maximumChoice,
                             format: format.currentIndex > 0 ? format.currentText : "" }
             pane.submitSearch()
             close()
@@ -1742,40 +1794,95 @@ Pane {
                         abliterated.currentIndex = 0
                         format.currentIndex = 0
                         minimum.clear()
-                        minSize.clear()
-                        maxSize.clear()
+                        publisher.typed = ""
+                        publisher.currentIndex = 0
+                        publisher.editText = ""
+                        minParameters.currentIndex = 0
+                        filtersDialog.maximumChoice = ""
                     }
                 }
-                Heading { text: qsTr("Model size (GiB)") }
+                Heading {
+                    visible: publisher.visible
+                    text: qsTr("Publisher")
+                }
+                Choice {
+                    id: publisher
+                    objectName: "modelHubPublisher"
+                    visible: !!pane.hub.searchOptions.publisher
+                    Accessible.name: qsTr("Publisher")
+                    editable: true
+                    property string typed: ""
+                    model: [filtersDialog.anyPublisher].concat(pane.hub.searchOptions.publisherSuggestions ?? [])
+                    contentItem: TextField {
+                        text: publisher.editText
+                        placeholderText: filtersDialog.anyPublisher
+                        Accessible.name: qsTr("Publisher")
+                        selectByMouse: true
+                        background: null
+                        // Qt selects an inline completion after textEdited. Apply uses the original edit.
+                        onTextEdited: publisher.typed = text
+                    }
+                    onActivated: {
+                        if (popup.visible) {
+                            typed = currentIndex > 0 ? currentText : ""
+                            editText = typed
+                        }
+                    }
+                    onAccepted: filtersDialog.applyFilters()
+                }
+                HubText {
+                    visible: publisher.visible
+                    text: qsTr("Filter by repository owner, which may be the quantizer or the original author.")
+                }
+
                 GridLayout {
+                    visible: !!pane.hub.searchOptions.parameters
                     Layout.fillWidth: true
                     columns: filterScroll.availableWidth < 260 * pane.uiScale ? 1 : 2
                     columnSpacing: 8 * pane.uiScale
-                    TextField {
-                        id: minSize
+                    ColumnLayout {
                         Layout.fillWidth: true
-                        Layout.minimumWidth: 0
-                        placeholderText: qsTr("Minimum")
-                        Accessible.name: qsTr("Minimum model size in GiB")
-                        inputMethodHints: Qt.ImhFormattedNumbersOnly
+                        Label { text: qsTr("Min parameters") }
+                        Choice {
+                            id: minParameters
+                            objectName: "modelHubMinParameters"
+                            Accessible.name: qsTr("Minimum total parameters")
+                            model: pane.hub.searchOptions.parameterBounds ?? []
+                            textRole: "label"
+                            valueRole: "value"
+                        }
                     }
-                    TextField {
-                        id: maxSize
+                    ColumnLayout {
                         Layout.fillWidth: true
-                        Layout.minimumWidth: 0
-                        placeholderText: qsTr("Maximum")
-                        Accessible.name: qsTr("Maximum model size in GiB")
-                        inputMethodHints: Qt.ImhFormattedNumbersOnly
+                        Label { text: qsTr("Max parameters") }
+                        Choice {
+                            id: maxParameters
+                            objectName: "modelHubMaxParameters"
+                            Accessible.name: qsTr("Maximum total parameters")
+                            model: pane.hub.searchOptions.automaticParameters
+                                ? [{ value: "auto", label: qsTr("Automatic (%1)")
+                                    .arg(pane.hub.searchStatus.automaticMaximum || qsTr("Any")) }]
+                                    .concat(pane.hub.searchOptions.parameterBounds ?? [])
+                                : pane.hub.searchOptions.parameterBounds ?? []
+                            textRole: "label"
+                            valueRole: "value"
+                            currentIndex: count > 0 ? Math.max(0, indexOfValue(filtersDialog.maximumChoice)) : -1
+                            onActivated: filtersDialog.maximumChoice = currentValue
+                        }
                     }
                 }
                 HubText {
-                    id: sizeError
-                    visible: !!text
-                    text: pane.hub.sizeRangeError(minSize.text, maxSize.text)
+                    id: rangeError
+                    visible: text.length > 0
+                    text: pane.hub.searchOptions.parameters
+                        ? pane.hub.parameterRangeError(minParameters.currentValue ?? "",
+                            filtersDialog.maximumChoice === "auto"
+                                ? (pane.hub.searchStatus.automaticMaximum ?? "") : filtersDialog.maximumChoice) : ""
                     color: Themes.statusColor(StatusMessages.Error, pane.palette.window)
                 }
                 HubText {
-                    text: qsTr("Leave either limit blank for no bound. Only variants with a known total download size can match a size limit.")
+                    visible: !!pane.hub.searchOptions.parameters
+                    text: qsTr("Bounds include all experts and include the selected endpoints. Active parameters, download size, and runtime memory are separate measurements.")
                     font.pointSize: pane.font.pointSize * 0.9
                 }
                 Repeater {

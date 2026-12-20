@@ -1,12 +1,15 @@
 #include "imagegenerationmodel.h"
 #include "models/modelhubmodel.h"
+#include "models/statusmessages.h"
 
 #include <gloriosus/ieventsource.h>
 #include <gloriosus/logging.h>
 
 #include <QBuffer>
+#include <QClipboard>
 #include <QDesktopServices>
 #include <QDir>
+#include <QGuiApplication>
 #include <QImageReader>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -33,6 +36,17 @@ QString format_key(QString key)
     if (key == u"tif")
         return QStringLiteral("tiff");
     return key;
+}
+
+QString markdown_text(const QString &text)
+{
+    QString escaped;
+    for (const auto character : text.simplified()) {
+        if (QStringView(u"\\`*_{}[]<>#|~&").contains(character))
+            escaped += u'\\';
+        escaped += character;
+    }
+    return escaped;
 }
 
 } // namespace
@@ -175,7 +189,8 @@ QVariantList ImageGenerationModel::projects() const
     QVariantList rows;
     for (const auto &id : project_order_) {
         const auto &project = projects_.constFind(id).value();
-        rows.append(QVariantMap{{"key", id}, {"label", project.name}, {"saved", project.saved}});
+        rows.append(QVariantMap{{"key", id}, {"label", project.name}, {"saved", project.saved},
+            {"icon", project.saved ? "image" : "private-chat"}});
     }
     return rows;
 }
@@ -250,6 +265,60 @@ void ImageGenerationModel::selectProject(const QString &id)
     updateThumbnails();
     showSelection();
     emit projectChanged();
+}
+
+void ImageGenerationModel::copyProject(const QString &id) const
+{
+    const auto project = projects_.constFind(id);
+    if (closing_ || project == projects_.cend())
+        return;
+
+    const auto &config = project->config;
+    const auto choices = models();
+    const auto model_key = config.value("model").toString();
+    const auto model = std::ranges::find_if(choices, [&](const QVariant &entry) {
+        const auto row = entry.toMap();
+        return model_key.isEmpty() ? row.value("error").toString().isEmpty() : row.value("key").toString() == model_key;
+    });
+    const auto model_info = model != choices.cend() ? model->toMap() : QVariantMap{};
+    const auto model_name = model_info.value("label", model_key).toString();
+    const auto size_key = config.value("size", default_size_).toString();
+    auto size_choices = model_info.value("sizes").toList();
+    if (size_choices.isEmpty())
+        size_choices = sizes_;
+    const auto size = std::ranges::find_if(size_choices, [&](const QVariant &entry) {
+        return entry.toMap().value("key").toString() == size_key;
+    });
+    const auto size_name = size != size_choices.cend() ? size->toMap().value("label").toString() : size_key;
+    auto device = config.value("device").toString();
+    if (device.isEmpty())
+        device = model_info.value("device").toString();
+    const auto fixed_steps = model_info.value("fixedSteps").toBool();
+    const auto default_steps = model_info.value("defaultSteps").toInt();
+    const auto steps = config.value("steps", default_steps_).toInt();
+    const auto step_text = fixed_steps ? tr("%1 (fixed)").arg(default_steps)
+        : steps > 0 ? QString::number(steps)
+        : default_steps > 0 ? tr("Auto (%1)").arg(default_steps) : tr("Auto");
+
+    auto markdown = QStringLiteral("# ") + markdown_text(project->name) + QStringLiteral("\n\n");
+    const auto field = [&](const QString &label, const QString &value) {
+        markdown += QStringLiteral("- **%1:** %2\n").arg(label, markdown_text(value));
+    };
+    field(tr("Model"), model_name.isEmpty() ? tr("Not selected") : model_name);
+    field(tr("Size"), size_name.isEmpty() ? tr("Model default") : size_name);
+    field(tr("Device"), device.isEmpty() ? tr("Model default") : device);
+    field(tr("Steps"), step_text);
+
+    markdown += QStringLiteral("\n## ") + tr("Prompt") + QStringLiteral("\n\n");
+    const auto prompt = config.value("prompt").toString();
+    if (prompt.isEmpty()) {
+        markdown += tr("No prompt set.") + u'\n';
+    } else {
+        for (const auto &line : prompt.split(u'\n'))
+            markdown += QStringLiteral("    ") + line + u'\n';
+    }
+    QGuiApplication::clipboard()->setText(markdown);
+    const auto status = showStatus(StatusMessages::Type::Success, tr("Image project copied to the clipboard."));
 }
 
 void ImageGenerationModel::saveCurrentProject()
@@ -695,7 +764,7 @@ void ImageGenerationModel::cancel()
 
 void ImageGenerationModel::unload()
 {
-    if (!closing_ && !projectBusy())
+    if (!closing_ && !projectBusy() && modelLoaded())
         job_ = unloadModel();
 }
 

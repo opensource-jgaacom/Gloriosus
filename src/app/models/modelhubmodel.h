@@ -91,7 +91,9 @@ public:
     Q_INVOKABLE void setTab(int tab);
     Q_INVOKABLE void setPurpose(const QString &value);
     Q_INVOKABLE void setRepository(const QString &key);
-    Q_INVOKABLE QString sizeRangeError(const QString &minimum, const QString &maximum) const;
+    Q_INVOKABLE QString parameterRangeError(const QString &minimum, const QString &maximum) const;
+    static std::optional<quint64> discoveryParameterMaximum(std::optional<quint64> ram,
+        std::optional<quint64> discrete_vram);
     Q_INVOKABLE void resetDiscovery();
     Q_INVOKABLE void prepareDownload(const QString &entry, const QString &variant);
     Q_INVOKABLE void chooseVariant(const QString &entry, const QString &variant);
@@ -178,11 +180,8 @@ private:
         QHash<QString, ModelFitEstimate> fits;
         QString error;
     };
-    void resetPreviews(bool clear);
-    bool needsInspection(const QString &entry) const;
-    bool hasUncheckedResults() const;
-    void pump();
-    QCoro::Task<void> inspectSize(RepositoryModelId id, std::stop_token stop);
+    std::optional<quint64> automaticParameterMaximum() const;
+    void refreshParameterDefault();
     QString quickFit(const RepositoryModel &row, std::optional<quint64> package_size = {}) const;
     QVariantMap presentation(const RepositoryModel &row) const;
     QVariantMap libraryPresentation(const ModelDescriptor &published, const ModelDescriptor &local,
@@ -197,9 +196,6 @@ private:
     QVariantMap filters_{{"rules", defaultRules()}, {"format", defaultFormat()}};
     QHash<QString, Preview> previews_;
     QSet<QString> wanted_;
-    QHash<QString, std::stop_source> inspecting_;
-    int remaining_size_checks_ = 0;
-    int running_ = 0;
     IModelHub &hub_;
     QTimer snapshot_timer_;
     std::list<QCoro::Task<void>> tasks_;
@@ -213,8 +209,7 @@ private:
     std::optional<RepositoryModelDetails> details_;
     QHash<QString, ModelFitEstimate> fits_;
     QSet<QString> unsuitable_entries_;
-    std::optional<double> min_size_gib_, max_size_gib_;
-    bool filterPackages(RepositoryModelDetails &details, const RepositoryModelId &model) const;
+    void filterPackages(RepositoryModelDetails &details, const RepositoryModelId &model) const;
     std::array<QString, 3> selections_;
     QHash<QString, QString> chosen_variants_;
     QString chosenVariant(const RepositoryModelDetails &details) const;
@@ -222,6 +217,12 @@ private:
     void presentDownload(const RepositoryModel &row, const QString &variant);
     QString repository_, cursor_, error_, search_error_, detail_error_, snapshot_error_;
     ModelSearchQuery query_;
+    ModelRepositoryId query_repository_;
+    QSet<QString> seen_cursors_;
+    QSet<QString> seen_results_;
+    qsizetype examined_ = 0;
+    bool query_loaded_ = false, filtered_batch_ = false, repeated_cursor_ = false;
+    std::optional<quint64> default_parameter_maximum_;
     int automatic_refills_ = 0;
     QString purpose_;
     ModelFitRequest fit_request_;

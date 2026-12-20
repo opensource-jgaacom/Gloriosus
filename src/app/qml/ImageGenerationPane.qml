@@ -10,6 +10,9 @@ Pane {
     required property ImageGenerationModel generation
     required property real uiScale
     required property bool enterToRun
+    property real sidebarWidth: 250
+    property bool projectOpen: !!generation.projectId
+    signal sidebarWidthAdjusted(real width)
     signal openModelsRequested
     readonly property var availableModels: generation.models.filter(row => !row.error)
     readonly property string unavailableModels: generation.models.filter(row => row.error)
@@ -33,71 +36,92 @@ Pane {
         }
     }
 
-    contentItem: GridLayout {
-        id: workspace
-        columns: width < 720 * pane.uiScale ? 1 : 2
-        columnSpacing: 8 * pane.uiScale
-        rowSpacing: 8 * pane.uiScale
+    function openProject(): void {
+        if (!generation.projectId)
+            return
+        projectOpen = true
+        if (workspace.singlePane)
+            Qt.callLater(() => backToProjects.forceActiveFocus())
+    }
 
-        ColumnLayout {
-            Layout.fillWidth: workspace.columns === 1
-            Layout.preferredWidth: 230 * pane.uiScale
-            Layout.fillHeight: workspace.columns === 2
+    component NewProjectButton: Button {
+        id: button
+
+        required property bool saved
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        display: projectActions.iconOnly ? AbstractButton.IconOnly : AbstractButton.TextBesideIcon
+        icon.source: saved ? "icons/new-chat.svg" : "icons/private-chat.svg"
+        text: saved ? qsTr("New saved") : qsTr("New private")
+        enabled: !pane.generation.projectBusy
+        onClicked: {
+            pane.generation.createProject(saved)
+            pane.openProject()
+        }
+        RoundedToolTip {
+            uiScale: pane.uiScale
+            visible: button.display === AbstractButton.IconOnly && (button.hovered || button.visualFocus)
+            text: button.text
+        }
+    }
+
+    contentItem: ResizableSidebar {
+        id: workspace
+        uiScale: pane.uiScale
+        preferredWidth: pane.sidebarWidth
+        singlePane: width < 720 * pane.uiScale
+        showDetail: pane.projectOpen && !!pane.generation.projectId
+        onWidthAdjusted: width => pane.sidebarWidthAdjusted(width)
+
+        sidebar: ColumnLayout {
+            anchors.fill: parent
+            spacing: 6 * pane.uiScale
 
             RowLayout {
+                id: projectActions
                 Layout.fillWidth: true
-                Button {
-                    text: qsTr("New saved")
-                    enabled: !pane.generation.projectBusy
-                    onClicked: pane.generation.createProject(true)
+                readonly property bool iconOnly: width < 230 * pane.uiScale
+                NewProjectButton {
+                    id: newSaved
+                    saved: true
                 }
-                Button {
-                    text: qsTr("New private")
-                    enabled: !pane.generation.projectBusy
-                    onClicked: pane.generation.createProject(false)
-                }
+                NewProjectButton { saved: false }
             }
 
-            ListView {
+            SidebarList {
+                id: projectList
+                objectName: "imageProjectList"
                 Layout.fillWidth: true
-                Layout.fillHeight: workspace.columns === 2
-                Layout.preferredHeight: 105 * pane.uiScale
-                clip: true
+                Layout.fillHeight: true
+                uiScale: pane.uiScale
                 model: pane.generation.projects
-                ScrollBar.vertical: ScrollBar {}
-                delegate: RowLayout {
-                    id: projectRow
-                    required property var modelData
-                    width: ListView.view.width
-                    ItemDelegate {
-                        Layout.fillWidth: true
-                        Layout.minimumWidth: 0
-                        text: projectRow.modelData.label
-                        icon.source: projectRow.modelData.saved ? "icons/image.svg" : "icons/private-chat.svg"
-                        highlighted: pane.generation.projectId === projectRow.modelData.key
-                        Accessible.name: projectRow.modelData.saved
-                            ? qsTr("%1 · Saved").arg(text) : qsTr("%1 · Private").arg(text)
-                        enabled: !pane.generation.projectBusy
-                        onClicked: pane.generation.selectProject(projectRow.modelData.key)
-                    }
-                    ToolButton {
-                        icon.source: "icons/trash.svg"
-                        Accessible.name: qsTr("Delete %1").arg(projectRow.modelData.label)
-                        enabled: !pane.generation.projectBusy
-                        onClicked: {
-                            deleteDialog.projectKey = projectRow.modelData.key
-                            deleteDialog.projectName = projectRow.modelData.label
-                            deleteDialog.open()
-                        }
-                    }
+                selectedKey: pane.generation.projectId
+                currentIndex: pane.generation.projects.findIndex(project => project.key === selectedKey)
+                settingsVisible: false
+                showEntryTooltips: true
+                onActivated: key => {
+                    if (pane.generation.projectBusy)
+                        return
+                    pane.generation.selectProject(key)
+                    if (pane.generation.projectId === key)
+                        pane.openProject()
                 }
+                onMenuRequested: (key, label, position) => {
+                    projectMenu.projectKey = key
+                    projectMenu.projectName = label
+                    projectMenu.popup(pane, projectList.mapToItem(pane, position))
+                }
+            }
+            Button {
+                visible: workspace.singlePane
+                text: qsTr("Models Hub")
+                onClicked: pane.openModelsRequested()
             }
         }
 
-        ScrollView {
+        detail: ScrollView {
             id: viewport
-            Layout.fillWidth: true
-            Layout.fillHeight: true
+            anchors.fill: parent
             contentWidth: availableWidth
             ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
 
@@ -108,10 +132,30 @@ Pane {
 
                 RowLayout {
                     Layout.fillWidth: true
+                    ToolButton {
+                        id: backToProjects
+                        text: qsTr("Back")
+                        icon.source: "icons/chevron-left.svg"
+                        display: AbstractButton.IconOnly
+                        Accessible.name: qsTr("Back to image projects")
+                        visible: workspace.singlePane
+                        onClicked: {
+                            pane.projectOpen = false
+                            if (projectList.currentIndex >= 0)
+                                projectList.positionViewAtIndex(projectList.currentIndex, ListView.Contain)
+                            Qt.callLater(() => {
+                                if (projectList.currentIndex >= 0)
+                                    projectList.forceActiveFocus()
+                                else
+                                    newSaved.forceActiveFocus()
+                            })
+                        }
+                    }
                     Label {
                         text: pane.generation.projects.find(project => project.key === pane.generation.projectId)?.label
                               ?? qsTr("Image generation")
                         Layout.fillWidth: true
+                        Layout.minimumWidth: 0
                         elide: Text.ElideRight
                         font.bold: true
                     }
@@ -338,7 +382,8 @@ Pane {
                             Item { Layout.fillWidth: true }
                             Button {
                                 text: qsTr("Unload model")
-                                enabled: !!pane.generation.projectId && !pane.generation.projectBusy
+                                visible: pane.generation.modelLoaded
+                                enabled: !pane.generation.projectBusy
                                 onClicked: pane.generation.unload()
                             }
                             ToolButton {
@@ -359,6 +404,29 @@ Pane {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    Menu {
+        id: projectMenu
+        objectName: "imageProjectContextMenu"
+        property string projectKey
+        property string projectName
+
+        MenuItem {
+            objectName: "copyImageProjectMenuItem"
+            text: qsTr("Copy")
+            onTriggered: pane.generation.copyProject(projectMenu.projectKey)
+        }
+        MenuItem {
+            objectName: "deleteImageProjectMenuItem"
+            text: qsTr("Delete")
+            enabled: !pane.generation.projectBusy
+            onTriggered: {
+                deleteDialog.projectKey = projectMenu.projectKey
+                deleteDialog.projectName = projectMenu.projectName
+                deleteDialog.open()
             }
         }
     }

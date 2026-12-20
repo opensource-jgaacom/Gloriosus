@@ -8,7 +8,9 @@ namespace gloriosus {
 
 enum class ModelSearchSort { Relevance, Released, Created, Updated, Trending, Downloads, Likes };
 
-enum class ModelSearchFilter { Operation, Modality, Feature, Architecture, Alignment, Downloads, Format, Name };
+enum class ModelSearchFilter {
+    Operation, Modality, Feature, Architecture, Alignment, Downloads, Format, Name, Publisher, Parameters
+};
 
 enum class ModelFilterMatch { Any, Require, Exclude };
 
@@ -35,6 +37,9 @@ struct ModelSearchQuery {
     QString cursor; ///< Opaque and scoped to the adapter and original query.
     QString purpose; ///< Runtime integration purpose key.
     QStringList discovery_formats; ///< Backend-supplied scope.
+    QString publisher; ///< Repository owner handle.
+    std::optional<quint64> minimum_parameters; ///< Inclusive bound on indexed total parameters.
+    std::optional<quint64> maximum_parameters; ///< Inclusive bound on indexed total parameters.
     bool operator==(const ModelSearchQuery &) const = default;
 };
 
@@ -48,13 +53,16 @@ struct ModelRepositoryInfo {
     std::vector<ModelSearchSort> retrieved_result_sorts;
     std::vector<std::pair<ModelSearchSort, QString>> sort_labels; ///< Optional provider-specific meanings.
     QString web_host; ///< Approved HTTPS host for canonical model pages, or empty.
+    QStringList publisher_suggestions;
 };
 
 struct RepositoryModelPage {
     enum class Coverage { RepositoryQuery, RetrievedResults };
     std::vector<RepositoryModel> models;
-    QString next_cursor; ///< Empty when the search is exhausted or stopped at its limit.
+    QString next_cursor; ///< Empty when the search is exhausted or continuation stopped.
     Coverage coverage = Coverage::RepositoryQuery;
+    qsizetype examined = 0; ///< Rows read from source pages before local filtering and deduplication.
+    bool repeated_cursor = false;
 };
 
 } // namespace gloriosus

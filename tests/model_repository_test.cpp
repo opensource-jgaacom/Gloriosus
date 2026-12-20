@@ -8,6 +8,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLocale>
 #include <QCoroTimer>
 #include <QUrlQuery>
 
@@ -334,31 +335,100 @@ void continuation_and_coverage()
     auto adapter = make_hugging_face_repository({}, fixture.transport());
     ModelSearchQuery query;
     query.capabilities = {{Operation::Transcribe, Modality::Audio, Modality::Text}};
-    for (int page = 1; page <= 12; ++page)
-        fixture.page("[]", QString::number(page));
+    query.publisher = " unsloth ";
+    query.minimum_parameters = 500'000'000;
+    query.maximum_parameters = 4'000'000'000;
+    for (int page = 1; page <= 13; ++page)
+        fixture.page(R"([{"id":"unsloth/filtered"}])", QString::number(page));
+    fixture.page(R"([{"id":"unsloth/matches","pipeline_tag":"automatic-speech-recognition",
+        "gguf":{"total":4000000000,"active":250000000}}])");
     auto result = QCoro::waitFor(adapter->search(query, {}));
     require(result.coverage == RepositoryModelPage::Coverage::RetrievedResults && !result.next_cursor.isEmpty() &&
-        fixture.requests.size() == 4 && QUrlQuery(fixture.requests.front().url).queryItemValue("pipeline_tag") ==
+        fixture.requests.size() == 4 && result.examined == 4 && result.models.empty() &&
+        QUrlQuery(fixture.requests.front().url).queryItemValue("pipeline_tag") ==
             "automatic-speech-recognition", "Bounded fetch or source-side operation filter failed.");
     auto altered = query;
-    altered.text = "other";
+    altered.publisher = "bartowski";
     altered.cursor = result.next_cursor;
+    fails(adapter->search(altered, {}), "expired Hugging Face search cursor");
+    altered = query;
+    altered.minimum_parameters.reset();
+    altered.cursor = result.next_cursor;
+    fails(adapter->search(altered, {}), "expired Hugging Face search cursor");
+    altered.minimum_parameters = query.minimum_parameters;
+    altered.maximum_parameters.reset();
     fails(adapter->search(altered, {}), "expired Hugging Face search cursor");
     require(fixture.requests.size() == 4, "An altered query triggered a request.");
     for (int turn = 0; turn < 2; ++turn) {
         query.cursor = result.next_cursor;
         result = QCoro::waitFor(adapter->search(query, {}));
     }
-    require(result.coverage == RepositoryModelPage::Coverage::RetrievedResults && result.next_cursor.isEmpty() &&
-        fixture.requests.size() == 12, "Search continuation bypassed the total request budget.");
+    require(!result.next_cursor.isEmpty() && fixture.requests.size() == 12,
+        "Search ended at the old 12-page limit.");
+    query.cursor = result.next_cursor;
+    result = QCoro::waitFor(adapter->search(query, {}));
+    require(result.next_cursor.isEmpty() && fixture.requests.size() == 14 && result.examined == 2 &&
+        result.models.size() == 1 && result.models.front().total_parameters == 4'000'000'000,
+        "Continuation lost the inclusive upper bound or the final matching result.");
+    for (const auto &request : fixture.requests) {
+        const QUrlQuery parameters(request.url);
+        require(parameters.queryItemValue("author") == "unsloth" &&
+            parameters.queryItemValue("num_parameters", QUrl::FullyDecoded) == "min:0.5B,max:4B",
+            "Publisher or parameter bounds changed on a continuation.");
+    }
+
+    query = {};
+    query.publisher = "arbitrary+owner&name";
+    query.minimum_parameters = 1'000'000'000'000;
+    query.text = "model name";
+    query.format = "gguf";
+    query.purpose = "local-llama";
+    query.sort = ModelSearchSort::Updated;
+    fixture.page("[]");
+    result = QCoro::waitFor(adapter->search(query, {}));
+    const QUrlQuery combined(fixture.requests.back().url);
+    require(combined.queryItemValue("author", QUrl::FullyDecoded) == query.publisher &&
+        fixture.requests.back().url.toEncoded().contains("author=arbitrary%2Bowner%26name") &&
+        combined.queryItemValue("num_parameters", QUrl::FullyDecoded) == "min:1T" &&
+        combined.queryItemValue("search") == query.text && combined.queryItemValue("apps") == "llama.cpp" &&
+        combined.queryItemValue("filter") == "gguf" && combined.queryItemValue("sort") == "lastModified" &&
+        !combined.hasQueryItem("pipeline_tag") && result.models.empty(),
+        "The publisher or one-sided range was changed when combined with other search parameters.");
+
+    query.publisher.clear();
+    query.minimum_parameters.reset();
+    query.maximum_parameters = 1'000'000'000'000;
+    fixture.page("[]");
+    QCoro::waitFor(adapter->search(query, {}));
+    const QUrlQuery upper(fixture.requests.back().url);
+    require(!upper.hasQueryItem("author") && upper.queryItemValue("num_parameters", QUrl::FullyDecoded) == "max:1T",
+        "Clearing Publisher or using a finite 1T maximum produced the wrong request.");
+    fixture.responses.push_back({"{}", {}, 400});
+    fails(adapter->search(query, {}), "rejected the search parameters");
+
+    query.maximum_parameters.reset();
+    query.minimum_parameters = 500'000'000;
+    fixture.page(R"([{"id":"owner/no-expanded-count"}])");
+    const QLocale previous_locale;
+    QLocale::setDefault(QLocale(QLocale::German));
+    result = QCoro::waitFor(adapter->search(query, {}));
+    QLocale::setDefault(previous_locale);
+    require(QUrlQuery(fixture.requests.back().url).queryItemValue("num_parameters", QUrl::FullyDecoded) == "min:0.5B" &&
+        result.models.size() == 1 && !result.models.front().total_parameters,
+        "Locale changed the wire format or missing expansion was mistaken for a second local range filter.");
 
     fixture.responses.push_back({"[]", {}, 200, "<https://outside.invalid/api/models?cursor=test>; rel=\"next\""});
     fails(adapter->search({}, {}), "invalid search continuation");
     fixture.responses.push_back({"[]", {}, 200, "<https://huggingface.co/api/models?cursor=test>; rel=\"next\""});
     fails(adapter->search({}, {}), "changed the search parameters");
-    fixture.page("[]", "repeat");
-    fixture.page("[]", "repeat");
-    fails(adapter->search({}, {}), "repeated a search continuation");
+    fixture.page(R"([{"id":"owner/one"}])", "repeat");
+    fixture.page(R"([{"id":"owner/one"},{"id":"owner/two"}])", "repeat");
+    result = QCoro::waitFor(adapter->search({}, {}));
+    require(result.repeated_cursor && result.next_cursor.isEmpty() && result.examined == 3 && result.models.size() == 2,
+        "A repeated continuation lost fetched models or kept paging.");
+    const QUrlQuery cleared(fixture.requests.back().url);
+    require(!cleared.hasQueryItem("author") && !cleared.hasQueryItem("num_parameters"),
+        "The unrestricted search still sent a publisher or range.");
 
     fixture.page(R"([{"id":"owner/new-created","createdAt":"2026-04-04T00:00:00Z"},
         {"id":"owner/old-release","cardData":{"release_date":"2025-05-01"}}])", "older-page");

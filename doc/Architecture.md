@@ -334,10 +334,13 @@ Discover, Installed and Downloads. Its view model subscribes to inventory and jo
 before reading snapshots. Leaving the Hub cancels its repository and fit
 requests. The profile keeps download jobs running. Discover shows a preliminary
 RAM estimate from the reported total parameter count or known variant size.
-Opening details loads the manifest. Explicit size filters also check manifests
-in bounded batches. Verify fit reads bounded GGUF ranges for the selected
-variant and assesses device placement under the configured workload. The
-default view includes unverified candidates and Show unsuitable reveals
+Discovery sends publisher and total-parameter constraints to the repository.
+Embedded llama starts with a hardware-derived parameter ceiling that users can
+change or clear. Each batch follows validated continuations and adds to the
+matching and examined repository counts. Local release-date ordering covers the
+accumulated results. Opening details loads the manifest. Verify fit reads bounded
+GGUF ranges for the selected variant and assesses device placement under the
+configured workload. The default view includes unverified candidates and Show unsuitable reveals
 excluded candidates within the selected scope. Download resolves the
 manifest directly from a result card or its details. One confirmation lists
 the package components, transfer estimate and any fit warnings, and accepts an
